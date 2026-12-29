@@ -1,0 +1,36 @@
+namespace cglib
+
+/// Removes the lens distortion from a whole RGBA image. The camera values stay the same for the result.
+/// Pixels that the photo does not cover become transparent black.
+pub fn straighten(c: Camera, rgba: [u8], width: u64, height: u64) -> Vec<u8> fails { Error } {
+    check_size(width, height)?
+    if rgba.len() != width * height * 4 { fail Error.BadImageSize }
+    let out: Vec<u8> = Vec.filled(rgba.len(), 0)
+    let right = width.to_f64() - 1.0
+    let low = height.to_f64() - 1.0
+    let limit = fold(c)
+    for y in 0..height {
+        for x in 0..width {
+            let nx = (x.to_f64() - c.cx) / c.fx
+            let ny = (y.to_f64() - c.cy) / c.fy
+            // Past the fold of the lens model the photo would show up a second time.
+            if !(nx * nx + ny * ny < limit) { continue }
+            let q = bend(c, nx, ny)
+            let px = c.fx * q.x + c.cx
+            let py = c.fy * q.y + c.cy
+            if !(px >= 0.0 && py >= 0.0 && px <= right && py <= low) { continue }
+            let ix = std.num.min(px.to_u64(), width - 2)
+            let iy = std.num.min(py.to_u64(), height - 2)
+            let fx = px - ix.to_f64()
+            let fy = py - iy.to_f64()
+            let i = (iy * width + ix) * 4
+            let to = (y * width + x) * 4
+            for k in 0..4u64 {
+                let a = rgba[i + k].to_f64() * (1.0 - fx) + rgba[i + 4 + k].to_f64() * fx
+                let b = rgba[i + width * 4 + k].to_f64() * (1.0 - fx) + rgba[i + width * 4 + 4 + k].to_f64() * fx
+                out[to + k] = (a * (1.0 - fy) + b * fy + 0.5).to_u8()
+            }
+        }
+    }
+    out
+}

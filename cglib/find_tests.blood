@@ -1,0 +1,232 @@
+namespace cglib
+
+struct Picture { gray: Vec<u8>, corners: Vec<Point> }
+
+/// Draws a board of `cols` by `rows` inner corners with a white border, 4 by 4 samples for each pixel.
+fn draw(c: Camera, pose: Pose, cols: u64, rows: u64, width: u64, height: u64) -> Picture {
+    let r = pose.rotation
+    let gray: Vec<u8> = Vec.with_capacity(width * height)
+    for y in 0..height { for x in 0..width {
+        let sum: f64 = 0.0
+        for j in 0..4u64 { for i in 0..4u64 {
+            let u = (x.to_f64() + (i.to_f64() - 1.5) / 4.0 - c.cx) / c.fx
+            let v = (y.to_f64() + (j.to_f64() - 1.5) / 4.0 - c.cy) / c.fy
+            // The ray meets the board where (u, v, 1) * depth = a * column 0 + b * column 1 + t.
+            let a1 = r[0] - u * r[6]
+            let b1 = r[1] - u * r[7]
+            let c1 = u * pose.tz - pose.tx
+            let a2 = r[3] - v * r[6]
+            let b2 = r[4] - v * r[7]
+            let c2 = v * pose.tz - pose.ty
+            let det = a1 * b2 - a2 * b1
+            let a = (c1 * b2 - c2 * b1) / det
+            let b = (a1 * c2 - a2 * c1) / det
+            let nc = cols.to_f64()
+            let nr = rows.to_f64()
+            if a < -2.0 || b < -2.0 || a >= nc + 1.0 || b >= nr + 1.0 { sum += 120.0 }
+            else if a < -1.0 || b < -1.0 || a >= nc || b >= nr { sum += 220.0 }
+            else if ((a + 1.0).to_u64() + (b + 1.0).to_u64()) % 2 == 0 { sum += 30.0 }
+            else { sum += 220.0 }
+        } }
+        gray.push((sum / 16.0 + 0.5).to_u8())
+    } }
+    let corners: Vec<Point> = []
+    for y in 0..rows { for x in 0..cols { corners.push(c.project(pose, x.to_f64(), y.to_f64(), 0.0) ?? Point { x: 0.0, y: 0.0 }) } }
+    Picture { gray: move gray, corners: move corners }
+}
+
+fn plain() -> Camera { Camera { fx: 300.0, fy: 300.0, cx: 159.5, cy: 119.5 } }
+
+/// A board whose middle is in front of the camera, turned by `spin` in the plane and tilted.
+fn placed(cols: u64, rows: u64, tilt_x: f64, tilt_y: f64, spin: f64, far: f64) -> Pose {
+    let r = mul3(rotation_of(tilt_x, tilt_y, 0.0), rotation_of(0.0, 0.0, spin))
+    let mx = (cols.to_f64() - 1.0) / 2.0
+    let my = (rows.to_f64() - 1.0) / 2.0
+    Pose { rotation: r, tx: -(r[0] * mx + r[1] * my), ty: -(r[3] * mx + r[4] * my), tz: far - (r[6] * mx + r[7] * my) }
+}
+
+fn worst(a: Vec<Point>, b: Vec<Point>) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..a.len() { m = m.max((a[i].x - b[i].x).hypot(a[i].y - b[i].y)) }
+    m
+}
+
+fn search(gray: Vec<u8>, w: u64, h: u64, b: Board) -> Option<Error> {
+    match try find_corners(gray, w, h, b) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "corners are found to a small part of a pixel, in the same order from every side" {
+    // The board has 6 by 5 corners, so its first corner can be told from its last.
+    for spin in [0.0f64, 0.7, 1.6, 2.5, 3.14159, 4.2, 5.5] {
+        let p = draw(plain(), placed(6, 5, 0.35, -0.25, spin, 13.0), 6, 5, 320, 240)
+        let got = find_corners(p.gray, 320, 240, Board { cols: 6, rows: 5 })?
+        assert got.len() == 30
+        assert worst(got, p.corners) < 0.2
+    }
+}
+
+test "a board with an equal number of rows and columns starts near the top left" {
+    let p = draw(plain(), placed(5, 5, 0.2, 0.2, 0.1, 12.0), 5, 5, 320, 240)
+    let got = find_corners(p.gray, 320, 240, Board { cols: 5, rows: 5 })?
+    assert worst(got, p.corners) < 0.2
+}
+
+test "found corners calibrate the camera that drew them" {
+    let c = plain()
+    let views: Vec<Vec<Point>> = []
+    let tilts: [[f64; 3]; 5] = [[0.5, 0.0, 0.0], [-0.4, 0.3, 0.5], [0.0, 0.6, 1.0], [0.3, -0.5, 2.0], [-0.5, -0.3, 4.0]]
+    for t in tilts { views.push(find_corners(draw(c, placed(7, 6, t[0], t[1], t[2], 13.0), 7, 6, 320, 240).gray, 320, 240, Board { cols: 7, rows: 6 })?) }
+    let got = calibrate(Board { cols: 7, rows: 6 }, views, 320, 240, Options { radial: 1, tangential: false })?
+    assert got.rms < 0.1
+    assert near(got.camera.fx, c.fx, 3.0) && near(got.camera.fy, c.fy, 3.0)
+    assert near(got.camera.cx, c.cx, 2.0) && near(got.camera.cy, c.cy, 2.0)
+}
+
+test "a board of another size is refused" {
+    let p = draw(plain(), placed(7, 6, 0.2, 0.2, 0.3, 14.0), 7, 6, 320, 240)
+    assert search(p.gray, 320, 240, Board { cols: 6, rows: 5 }) == .Some(.BoardNotFound)
+    assert search(p.gray, 320, 240, Board { cols: 8, rows: 6 }) == .Some(.BoardNotFound)
+    assert search(p.gray, 320, 240, Board { cols: 6, rows: 6 }) == .Some(.BoardNotFound)
+    // The same board read the other way round is fine.
+    assert search(p.gray, 320, 240, Board { cols: 6, rows: 7 }) == .None
+}
+
+test "covered corners at one side do not turn a board into a smaller one" {
+    for hidden in 1..=3u64 {
+        let p = draw(plain(), placed(9, 6, 0.1, 0.1, 0.1, 15.0), 9, 6, 320, 240)
+        for k in 0..hidden {
+            let at = p.corners[k * 9 + 8]
+            for y in 0..240u64 { for x in 0..320u64 { if (x.to_f64() - at.x).hypot(y.to_f64() - at.y) < 8.0 { p.gray[y * 320 + x] = 128 } } }
+        }
+        assert search(p.gray, 320, 240, Board { cols: 8, rows: 6 }) == .Some(.BoardNotFound)
+        assert search(p.gray, 320, 240, Board { cols: 9, rows: 6 }) == .Some(.BoardNotFound)
+    }
+}
+
+test "noise and small boards do not mix" (seed: u64) {
+    let state = seed * 104729 + 3
+    let noise: Vec<u8> = []
+    for _ in 0..320 * 240u64 {
+        state = (state * 48271) % 2147483647
+        noise.push((state % 256).to_u8())
+    }
+    assert search(noise, 320, 240, Board { cols: 3, rows: 3 }) == .Some(.BoardNotFound)
+    assert search(noise, 320, 240, Board { cols: 4, rows: 3 }) == .Some(.BoardNotFound)
+    let p = draw(plain(), placed(9, 6, 0.3, 0.1 * seed.to_f64(), 0.1, 16.0), 9, 6, 320, 240)
+    assert search(p.gray, 320, 240, Board { cols: 3, rows: 3 }) == .Some(.BoardNotFound)
+}
+
+test "a board with a covered corner is refused" {
+    let p = draw(plain(), placed(6, 5, 0.1, 0.1, 0.0, 13.0), 6, 5, 320, 240)
+    let at = p.corners[8]
+    for y in 0..240u64 { for x in 0..320u64 {
+        if (x.to_f64() - at.x).hypot(y.to_f64() - at.y) < 11.0 { p.gray[y * 320 + x] = 128 }
+    } }
+    assert search(p.gray, 320, 240, Board { cols: 6, rows: 5 }) == .Some(.BoardNotFound)
+}
+
+test "a board that leaves the picture is refused" {
+    let pose = placed(6, 5, 0.1, 0.1, 0.0, 13.0)
+    pose.tx += 4.5
+    let p = draw(plain(), pose, 6, 5, 320, 240)
+    assert search(p.gray, 320, 240, Board { cols: 6, rows: 5 }) == .Some(.BoardNotFound)
+}
+
+test "pictures without a board are refused, whatever they hold" (seed: u64) {
+    let state = seed * 7919 + 17
+    let w = 40 + seed * 23
+    let h = 33 + seed * 11
+    let noise: Vec<u8> = []
+    let stripes: Vec<u8> = []
+    let squares: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        state = (state * 48271) % 2147483647
+        noise.push((state % 256).to_u8())
+        stripes.push(if (x + y * seed) / 6 % 2 == 0 { 20 } else { 230 })
+        squares.push(if (x / 6 + y / 6) % 2 == 0 { 20 } else { 230 })
+    } }
+    let b = Board { cols: 9, rows: 6 }
+    assert search(noise, w, h, b) == .Some(.BoardNotFound)
+    assert search(stripes, w, h, b) == .Some(.BoardNotFound)
+    // Endless squares hold many boards, or too few. Either answer is fine, but it must not stop the program.
+    let _ = search(squares, w, h, b)
+    assert search(Vec.filled(w * h, 255), w, h, b) == .Some(.BoardNotFound)
+}
+
+test "a wrong buffer or size is refused" {
+    let b = Board { cols: 9, rows: 6 }
+    assert search(Vec.filled(100, 0), 20, 20, b) == .Some(.BadImageSize)
+    assert search([], 0, 0, b) == .Some(.BadImageSize)
+    assert search([], 18446744073709551615, 2, b) == .Some(.BadImageSize)
+    assert search(Vec.filled(400, 0), 20, 20, Board { cols: 65, rows: 6 }) == .Some(.BadBoard)
+}
+
+test "straighten moves a pixel to where undistort says" {
+    let c = Camera { fx: 100.0, fy: 100.0, cx: 50.0, cy: 40.0, k1: -0.3 }
+    let rgba: Vec<u8> = Vec.filled(100 * 80 * 4, 0)
+    // A soft spot around (80, 60).
+    for y in 0..80u64 { for x in 0..100u64 {
+        let d = (x.to_f64() - 80.0).hypot(y.to_f64() - 60.0)
+        rgba[(y * 100 + x) * 4] = (250.0 * (-d * d / 8.0).exp()).to_u8()
+    } }
+    let out = straighten(c, rgba, 100, 80)?
+    let sum: f64 = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    for y in 0..80u64 { for x in 0..100u64 {
+        let v = out[(y * 100 + x) * 4].to_f64()
+        sum += v
+        sx += v * x.to_f64()
+        sy += v * y.to_f64()
+    } }
+    let .Some(want) = c.undistort(Point { x: 80.0, y: 60.0 }) else { assert false; return }
+    assert near(sx / sum, want.x, 0.3) && near(sy / sum, want.y, 0.3)
+    assert (try straighten(c, rgba, 100, 81)) is .Err(.BadImageSize)
+}
+
+test "grey follows the usual weights" {
+    assert gray_from_rgba([255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0]) == [255, 0, 76, 150, 29]
+}
+
+test "the squares must be right, not only the corners" {
+    let p = draw(plain(), placed(9, 6, 0.2, 0.1, 0.1, 15.0), 9, 6, 320, 240)
+    let g = blur(shrink(p.gray, 320, 240, 1), 1.2)
+    let spots: Vec<Spot> = []
+    for c in p.corners { spots.push(Spot { x: c.x, y: c.y, rise: 0.0, fall: 0.0, strength: 0.0 }) }
+    let all: Vec<u64> = [i for i in 0..54u64]
+    assert looks_like_board(g, spots, all, 9)
+    // Every smaller board inside this one goes on past a side.
+    let left: Vec<u64> = [i for i in 0..54u64 if i % 9 < 8]
+    let right: Vec<u64> = [i for i in 0..54u64 if i % 9 > 0]
+    assert !looks_like_board(g, spots, left, 8)
+    assert !looks_like_board(g, spots, right, 8)
+    assert !looks_like_board(g, spots, all.slice(0, 45), 9)
+    assert !looks_like_board(g, spots, all.slice(9, 54), 9)
+    // One corner in a wrong place.
+    let moved_spots = spots.clone()
+    moved_spots[22].x += 9.0
+    assert !looks_like_board(g, moved_spots, all, 9)
+    // One dark square painted white.
+    let hole = p.gray.clone()
+    let a = p.corners[20]
+    let b = p.corners[30]
+    for y in 0..240u64 { for x in 0..320u64 {
+        if (x.to_f64() - (a.x + b.x) / 2.0).hypot(y.to_f64() - (a.y + b.y) / 2.0) < 8.0 { hole[y * 320 + x] = 220 }
+    } }
+    assert !looks_like_board(blur(shrink(hole, 320, 240, 1), 1.2), spots, all, 9)
+}
+
+test "a very blurred board is found" {
+    let p = draw(plain(), placed(6, 5, 0.1, 0.1, 0.2, 10.0), 6, 5, 320, 240)
+    let soft = blur(shrink(p.gray, 320, 240, 1), 6.0)
+    let gray: Vec<u8> = [v.to_f64().round().to_u8() for v in soft.px]
+    let got = find_corners(gray, 320, 240, Board { cols: 6, rows: 5 })?
+    assert worst(got, p.corners) < 1.0
+}
+
+test "a small board in a large picture is found on a larger copy" {
+    let c = Camera { fx: 1000.0, fy: 1000.0, cx: 599.5, cy: 299.5 }
+    let p = draw(c, placed(6, 5, 0.1, 0.1, 0.2, 110.0), 6, 5, 1200, 600)
+    let got = find_corners(p.gray, 1200, 600, Board { cols: 6, rows: 5 })?
+    assert worst(got, p.corners) < 0.4
+}

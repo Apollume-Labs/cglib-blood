@@ -1,0 +1,11 @@
+/// Calibrates a camera from photo files.
+Package {
+    name: "cglib_cli"
+    version: "0.1.0"
+    entry: "cglib_cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "cglib", source: .Path { path: "../cglib" } }
+        Dep { name: "image", source: .Blood }
+    ]
+}

@@ -1,0 +1,92 @@
+namespace cglib
+
+/// A position in an image, in pixels. The centre of the first pixel is `(0, 0)`, as in OpenCV.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// A flat chessboard. `cols` and `rows` count the inner corners, where four squares meet, not the squares.
+/// `square` is the side of one square in any unit: the poses come back in that same unit.
+@derive(Copy, Eq, Show)
+pub struct Board { pub cols: u64, pub rows: u64, pub square: f64 = 1.0 }
+
+/// A pinhole camera with the Brown-Conrady lens model. The names and the order match OpenCV's `k1, k2, p1, p2, k3`.
+@derive(Copy, Eq, Show)
+pub struct Camera {
+    pub fx: f64
+    pub fy: f64
+    pub cx: f64
+    pub cy: f64
+    pub k1: f64 = 0.0
+    pub k2: f64 = 0.0
+    pub p1: f64 = 0.0
+    pub p2: f64 = 0.0
+    pub k3: f64 = 0.0
+}
+
+/// Where the board was: `camera point = rotation * board point + (tx, ty, tz)`. The rotation is row by row.
+@derive(Copy, Show)
+pub struct Pose { pub rotation: [f64; 9], pub tx: f64, pub ty: f64, pub tz: f64 }
+
+/// Which lens terms to estimate. A term that is left out stays 0.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// How many of `k1, k2, k3` to estimate, 0 to 3. Use 2 when there are few photos.
+    pub radial: u64 = 3
+    /// Whether to estimate `p1` and `p2`.
+    pub tangential: bool = true
+    pub max_iterations: u64 = 200
+}
+
+/// The answer of `calibrate`.
+@derive(Show)
+pub struct Calibration {
+    pub camera: Camera
+    /// One standard deviation of each camera value. It covers random corner noise only, not a bent or badly measured board.
+    pub deviation: Camera
+    /// One pose for each view, in the order of the views.
+    pub poses: Vec<Pose>
+    /// Root mean square distance in pixels between the given corners and the corners the camera predicts.
+    pub rms: f64
+    /// The same distance for each view. A view far above the others is probably a bad photo.
+    pub view_rms: Vec<f64>
+    pub iterations: u64
+}
+
+/// Why a call was refused. `at` counts views from 0.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `cols` and `rows` must be 3 to 64 and `square` must be from 1e-9 to 1e9.
+    BadBoard
+    /// The width and height must be 16 to 16384, and the pixel buffer must have the matching size.
+    BadImageSize
+    /// `radial` must be 0 to 3 and `max_iterations` 1 to 10000.
+    BadOptions
+    /// At least 3 views are needed.
+    TooFewViews
+    /// This view does not have `cols * rows` corners.
+    CornerCount { at: u64 }
+    /// This view has a corner that is not a number or is far outside the image.
+    BadCorner { at: u64 }
+    /// The corners of this view are on one line or on top of each other.
+    FlatView { at: u64 }
+    /// The corners of this view do not fit a flat board in front of the camera. They may be in the wrong order.
+    WrongCorners { at: u64 }
+    /// The views do not determine the camera. The board must be tilted in at least 3 different ways.
+    Degenerate
+    /// The search did not reach a best answer.
+    NotSettled
+    /// No complete board was found in the image.
+    BoardNotFound
+}
+
+/// The number of inner corners. A board that is too large to be valid counts as the largest number.
+pub fn Board.corners(b: Board) -> u64 { b.cols.saturating_mul(b.rows) }
+
+priv fn check_board(b: Board) -> () fails { Error } {
+    let sides = b.cols >= 3 && b.cols <= 64 && b.rows >= 3 && b.rows <= 64
+    if !sides || !(b.square >= 1e-9 && b.square <= 1e9) { fail Error.BadBoard }
+}
+
+priv fn check_size(width: u64, height: u64) -> () fails { Error } {
+    if width < 16 || height < 16 || width > 16384 || height > 16384 { fail Error.BadImageSize }
+}

@@ -1,0 +1,141 @@
+namespace cglib
+
+/// A place that looks like the meeting point of four squares.
+@derive(Copy)
+priv struct Spot {
+    x: f64
+    y: f64
+    /// The directions of the two edges, in radians from 0 to pi. Turning clockwise on the screen, the image goes
+    /// from dark to bright across `rise` and from bright to dark across `fall`. Neighbours on a board swap them.
+    rise: f64
+    fall: f64
+    strength: f64
+}
+
+const RING: u64 = 32
+
+/// Finds the spots of an image that was blurred a little.
+priv fn find_spots(g: Gray, limit: u64) -> Vec<Spot> {
+    let w = g.w
+    let edge: u64 = 7
+    if w < 2 * edge + 3 || g.h < 2 * edge + 3 { return [] }
+    // At a saddle the brightness curves up one way and down the other, so this value is above 0.
+    let s: Vec<f32> = Vec.filled(w * g.h, 0.0f32)
+    for y in edge..g.h - edge {
+        for x in edge..w - edge {
+            let i = y * w + x
+            let c = 2.0f32 * g.px[i]
+            let xx = g.px[i - 1] + g.px[i + 1] - c
+            let yy = g.px[i - w] + g.px[i + w] - c
+            let xy = 0.25f32 * (g.px[i - w - 1] + g.px[i + w + 1] - g.px[i - w + 1] - g.px[i + w - 1])
+            s[i] = xy * xy - xx * yy
+        }
+    }
+    let out: Vec<Spot> = []
+    for y in edge..g.h - edge {
+        for x in edge..w - edge {
+            let i = y * w + x
+            let v = s[i]
+            if !(v > 0.5f32) { continue }
+            if s[i - 1] >= v || s[i + 1] > v || s[i - w] >= v || s[i + w] > v { continue }
+            if !is_peak(s, w, i, v) { continue }
+            if read_spot(g, x, y, v.to_f64()) is .Some(spot) { out.push(spot) }
+        }
+    }
+    out.sort_by { a, b => b.strength.cmp(a.strength) }
+    out.truncate(limit)
+    out
+}
+
+priv fn is_peak(s: Vec<f32>, w: u64, i: u64, v: f32) -> bool {
+    for dy in 0..5u64 {
+        for dx in 0..5u64 {
+            let j = i + dy * w + dx - 2 * w - 2
+            if j < i && s[j] >= v { return false }
+            if j > i && s[j] > v { return false }
+        }
+    }
+    true
+}
+
+priv fn read_spot(g: Gray, x: u64, y: u64, strength: f64) -> Option<Spot> {
+    let i = y * g.w + x
+    let c = g.px[i].to_f64()
+    let l = g.px[i - 1].to_f64()
+    let r = g.px[i + 1].to_f64()
+    let u = g.px[i - g.w].to_f64()
+    let d = g.px[i + g.w].to_f64()
+    let xx = l + r - 2.0 * c
+    let yy = u + d - 2.0 * c
+    let xy = 0.25 * (g.px[i - g.w - 1].to_f64() + g.px[i + g.w + 1].to_f64() - g.px[i - g.w + 1].to_f64() - g.px[i + g.w - 1].to_f64())
+    let gx = 0.5 * (r - l)
+    let gy = 0.5 * (d - u)
+    let det = xx * yy - xy * xy
+    if !(det < 0.0) { return .None }
+    let sx = -(yy * gx - xy * gy) / det
+    let sy = -(xx * gy - xy * gx) / det
+    if !(sx.abs() < 1.5 && sy.abs() < 1.5) { return .None }
+    let px = x.to_f64() + sx
+    let py = y.to_f64() + sy
+    if !holds(g, px, py, 5.0) { return .None }
+    let (rise, fall) = read_ring(g, px, py, 4.0)?
+    .Some(Spot { x: px, y: py, rise, fall, strength })
+}
+
+/// Walks a circle around the place. A corner of a board changes between dark and bright exactly four times,
+/// and opposite sides are alike.
+priv fn read_ring(g: Gray, x: f64, y: f64, radius: f64) -> Option<(f64, f64)> {
+    let v: [f64; 32] = [0.0; 32]
+    let low: f64 = 1e9
+    let high: f64 = -1e9
+    for i in 0..RING {
+        let (s, c) = (i.to_f64() * std.f64.TAU / RING.to_f64()).sin_cos()
+        v[i] = sample(g, x + radius * c, y + radius * s)
+        low = low.min(v[i])
+        high = high.max(v[i])
+    }
+    let span = high - low
+    if span < 8.0 { return .None }
+    let mid = sample(g, x, y)
+    // The centre of a saddle lies between dark and bright.
+    if mid < low + 0.15 * span || mid > high - 0.15 * span { return .None }
+    let half = RING / 2
+    let uneven = 0.0
+    for i in 0..half { uneven += (v[i] - v[i + half]).abs() }
+    if uneven / half.to_f64() > 0.35 * span { return .None }
+    let up: [f64; 2] = [0.0; 2]
+    let down: [f64; 2] = [0.0; 2]
+    let ups: u64 = 0
+    let downs: u64 = 0
+    for i in 0..RING {
+        let a = v[i] - mid
+        let b = v[(i + 1) % RING] - mid
+        if (a < 0.0) == (b < 0.0) { continue }
+        let at = (i.to_f64() + a / (a - b)) * std.f64.TAU / RING.to_f64()
+        if a < 0.0 {
+            if ups == 2 { return .None }
+            up[ups] = at
+            ups += 1
+        } else {
+            if downs == 2 { return .None }
+            down[downs] = at
+            downs += 1
+        }
+    }
+    if ups != 2 || downs != 2 { return .None }
+    .Some((middle(up[0], up[1])?, middle(down[0], down[1])?))
+}
+
+/// The one direction, from 0 to pi, for two crossings that should be half a turn apart. At most 0.6 radians off is allowed.
+priv fn middle(a: f64, b: f64) -> Option<f64> {
+    let gap = b - a - std.f64.PI
+    if gap.abs() > 0.6 { return .None }
+    let m = a + gap / 2.0
+    .Some(if m < 0.0 { m + std.f64.PI } else if m >= std.f64.PI { m - std.f64.PI } else { m })
+}
+
+/// The angle between two directions without a sign, from 0 to half of pi.
+priv fn apart(a: f64, b: f64) -> f64 {
+    let d = (a - b).abs().rem_euclid(std.f64.PI)
+    d.min(std.f64.PI - d)
+}

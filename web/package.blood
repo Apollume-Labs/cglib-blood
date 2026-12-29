@@ -1,0 +1,8 @@
+/// The library as WebAssembly, for the calibration page.
+Package {
+    name: "cglib_web"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "cglib", source: .Path { path: "../cglib" } }]
+    ffi: Ffi { symbols: ["cglib_*"] }
+}

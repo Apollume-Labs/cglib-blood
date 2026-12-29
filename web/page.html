@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src blob: data:; worker-src blob:">
+<title>Camera calibration</title>
+<style>
+:root { color-scheme: light dark; --line: light-dark(#cfd4da, #3b4149); --soft: light-dark(#f4f6f8, #1b1f24); --good: light-dark(#0a7a3d, #55c98a); --bad: light-dark(#b3261e, #ff8a80); }
+* { box-sizing: border-box; }
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 960px; padding: 24px 16px 64px; }
+h1 { font-size: 1.6rem; margin: 0; }
+h2 { font-size: 1.15rem; margin: 32px 0 8px; }
+p { margin: 8px 0; }
+fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 16px; }
+label { display: grid; gap: 4px; }
+input[type=number] { font: inherit; width: 9rem; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+button, .pick { font: inherit; padding: 10px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: inherit; cursor: pointer; display: inline-block; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible, .pick:focus-within { outline: 3px solid #4c8dff; outline-offset: 2px; }
+.pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+#photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; padding: 0; list-style: none; }
+#photos li { border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow-wrap: anywhere; font-size: .9rem; }
+canvas { max-width: 100%; display: block; border-radius: 4px; }
+.good { color: var(--good); } .bad { color: var(--bad); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; }
+td, th { text-align: right; padding: 4px 16px 4px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+th:first-child { text-align: left; }
+footer { margin-top: 48px; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>Camera calibration</h1>
+<p>Your photos stay on this computer. This page has no permission to send anything.</p>
+
+<h2>1. Describe your chessboard</h2>
+<fieldset id="board">
+<label>Inner corners across <input id="cols" type="number" min="3" max="64" value="9"></label>
+<label>Inner corners down <input id="rows" type="number" min="3" max="64" value="6"></label>
+</fieldset>
+<p>An inner corner is a point where four squares meet. A board with 10 by 7 squares has 9 by 6 inner corners.</p>
+
+<h2>2. Choose your photos</h2>
+<p>Use 10 to 20 photos from one camera, with the same zoom and focus. Tilt the board differently in each one, and show the whole board. JPEG, PNG and WebP photos work.</p>
+<label class="pick"><span>Choose photos</span><input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple></label>
+<p id="status" role="status"></p>
+<ul id="photos"></ul>
+
+<section id="result" hidden>
+<h2>3. Result</h2>
+<p id="summary"></p>
+<div class="scroll"><table><thead><tr><th>Value</th><th>Result</th><th>Uncertainty (±)</th></tr></thead><tbody id="values"></tbody></table></div>
+<p><button id="json">Save as JSON</button> <button id="yaml">Save for OpenCV (YAML)</button></p>
+<h2>4. First photo without lens distortion</h2>
+<canvas id="straight"></canvas>
+</section>
+<footer>Apollume. Created by Zakariae Mrabet. Written in Blood.</footer>
+
+<script>
+"use strict";
+const WASM = "@WASM@";
+const NAMES = ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3"];
+const REASONS = {
+  1: "The board size must be 3 to 64 corners on each side.", 2: "The photo is too small or too large.", 4: "At least 3 photos with a complete board are needed.",
+  12: "In one photo the corners do not fit a flat board.", 7: "In one photo the corners are on one line.", 8: "The photos are too much alike. The board must be tilted in at least 3 different ways.",
+  9: "No stable answer was found. Add more photos with different tilts.", 10: "No complete board found.",
+};
+const reason = c => REASONS[c % 100] || `Internal error ${c}.`;
+const $ = id => document.getElementById(id);
+
+// The work runs beside the page, so the page never freezes. This function is the whole program of that worker.
+function worker() {
+  let compiled = null;
+  // A fresh instance for each call: after a crash or a very large photo nothing is left behind.
+  const call = async (work) => {
+    const e = (await WebAssembly.instantiate(await compiled, {})).exports;
+    if (e.__wasm_call_ctors) e.__wasm_call_ctors();
+    const place = (data) => {
+      const p = e.blood_alloc(Math.max(data.byteLength, 1), 16) >>> 0;
+      if (!p) throw new Error("out of memory");
+      new Uint8Array(e.memory.buffer, p, data.byteLength).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      return p;
+    };
+    return work(e, place);
+  };
+  const jobs = {
+    find: ({ img, cols, rows }) => call((e, place) => {
+      const n = cols * rows * 2, src = place(img.data), out = place(new Float64Array(n));
+      const code = e.cglib_find(src, img.data.length, img.width, img.height, cols, rows, out, n);
+      return { code, corners: code ? null : new Float64Array(e.memory.buffer, out, n).slice() };
+    }),
+    solve: ({ views, cols, rows, width, height }) => call((e, place) => {
+      const all = new Float64Array(views.length * cols * rows * 2), size = 19 + views.length;
+      views.forEach((v, i) => all.set(v, i * cols * rows * 2));
+      const src = place(all), out = place(new Float64Array(size));
+      const code = e.cglib_solve(src, all.length, cols, rows, 1, width, height, 3, 1, out, size);
+      return { code, out: code ? null : new Float64Array(e.memory.buffer, out, size).slice() };
+    }),
+    straighten: ({ camera, img }) => call((e, place) => {
+      const cam = place(camera), src = place(img.data), out = place(new Uint8Array(img.data.length));
+      const code = e.cglib_straighten(cam, 9, src, img.data.length, img.width, img.height, out, img.data.length);
+      return code ? null : new ImageData(new Uint8ClampedArray(e.memory.buffer, out, img.data.length).slice(), img.width, img.height);
+    }),
+  };
+  self.onmessage = async ({ data }) => {
+    if (data.wasm) { compiled = WebAssembly.compile(data.wasm); return; }
+    try { self.postMessage({ id: data.id, value: await jobs[data.job](data) }); } catch { self.postMessage({ id: data.id, failed: true }); }
+  };
+}
+
+const side = new Worker(URL.createObjectURL(new Blob([`(${worker})()`], { type: "text/javascript" })));
+side.postMessage({ wasm: Uint8Array.from(atob(WASM), c => c.charCodeAt(0)) });
+const waiting = new Map();
+let asked = 0;
+side.onmessage = ({ data }) => {
+  const w = waiting.get(data.id);
+  waiting.delete(data.id);
+  if (data.failed) w.no(new Error("internal")); else w.yes(data.value);
+};
+const ask = (job, input) => new Promise((yes, no) => {
+  waiting.set(++asked, { yes, no });
+  side.postMessage({ id: asked, job, ...input });
+});
+
+// Phones store a photo as the sensor saw it, plus a mark that says how to turn it. Calibration needs the photo as the
+// sensor saw it, and browsers follow the mark even when asked not to, so the mark is taken out of a copy of the file.
+// Returns null for a file that is not a JPEG, PNG or WebP photo.
+function withoutTurnMark(b) {
+  const text = (at, n) => String.fromCharCode(...b.subarray(at, at + n));
+  const long = at => ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    // JPEG: a chain of marked parts up to the picture data. The mark is in a part that starts with "Exif".
+    for (let at = 2; at + 10 < b.length;) {
+      if (b[at] !== 0xff) break;
+      if (b[at + 1] === 0xff) { at++; continue; }
+      if (b[at + 1] === 0xda) break;
+      if (b[at + 1] === 0xe1 && text(at + 4, 4) === "Exif") b[at + 4] = 0x78;
+      at += 2 + ((b[at + 2] << 8) | b[at + 3]);
+    }
+    return b;
+  }
+  if (text(1, 3) === "PNG") {
+    const keep = [b.subarray(0, 8)];
+    for (let at = 8; at + 12 <= b.length;) {
+      const end = at + 12 + long(at);
+      if (text(at + 4, 4) !== "eXIf") keep.push(b.subarray(at, end));
+      at = end;
+    }
+    return new Blob(keep);
+  }
+  if (text(0, 4) === "RIFF" && text(8, 4) === "WEBP") {
+    for (let at = 12; at + 8 <= b.length;) {
+      const size = b[at + 4] + b[at + 5] * 256 + b[at + 6] * 65536 + b[at + 7] * 16777216;
+      if (text(at, 4) === "EXIF") b[at] = 0x78;
+      at += 8 + size + size % 2;
+    }
+    return b;
+  }
+  return null;
+}
+
+async function pixels(file) {
+  const plain = withoutTurnMark(new Uint8Array(await file.arrayBuffer()));
+  if (!plain) throw new Error("format");
+  const bitmap = await createImageBitmap(new Blob([plain]), { colorSpaceConversion: "none" });
+  const c = new OffscreenCanvas(bitmap.width, bitmap.height), g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  return g.getImageData(0, 0, c.width, c.height);
+}
+
+async function drawSmall(canvas, img, corners) {
+  const picture = await createImageBitmap(img), k = 400 / Math.max(img.width, img.height);
+  canvas.width = Math.round(img.width * k);
+  canvas.height = Math.round(img.height * k);
+  const g = canvas.getContext("2d");
+  g.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  if (!corners) return;
+  g.strokeStyle = g.fillStyle = "#ff3d6e";
+  g.lineWidth = 1.5;
+  g.beginPath();
+  for (let i = 0; i < corners.length; i += 2) g[i ? "lineTo" : "moveTo"]((corners[i] + .5) * k, (corners[i + 1] + .5) * k);
+  g.stroke();
+  g.beginPath();
+  g.arc((corners[0] + .5) * k, (corners[1] + .5) * k, 5, 0, 7);
+  g.fill();
+}
+
+let files = [], run = 0, last = null;
+
+async function start() {
+  const mine = ++run;
+  const cols = +$("cols").value, rows = +$("rows").value;
+  $("result").hidden = true;
+  $("photos").replaceChildren();
+  $("status").textContent = "";
+  $("straight").width = 0;
+  if (!files.length) return;
+  const whole = n => Number.isInteger(n) && n >= 3 && n <= 64;
+  if (!whole(cols) || !whole(rows)) { $("status").textContent = REASONS[1]; return; }
+  const good = [];
+  let size = null, first = null, done = 0;
+  for (const file of files) {
+    $("status").textContent = `Reading photo ${++done} of ${files.length}`;
+    const li = document.createElement("li"), canvas = document.createElement("canvas"), name = document.createElement("div"), note = document.createElement("div");
+    name.textContent = file.name;
+    li.append(canvas, name, note);
+    $("photos").append(li);
+    let text = "", corners = null;
+    try {
+      const img = await pixels(file);
+      const r = await ask("find", { img, cols, rows });
+      if (mine !== run) return;
+      corners = r.corners;
+      if (r.code) text = reason(r.code);
+      else if (size && (size[0] !== img.width || size[1] !== img.height)) { text = `Not used: another size than the first photo (${size[0]} x ${size[1]}).`; corners = null; }
+      else { size = [img.width, img.height]; first = first || img; good.push({ corners, note, file: file.name }); }
+      await drawSmall(canvas, img, corners).catch(() => {});
+    } catch (e) { text = e.message === "internal" ? "Internal error while reading this photo." : "This file cannot be read as a JPEG, PNG or WebP photo."; }
+    if (mine !== run) return;
+    note.className = text ? "bad" : "good";
+    note.textContent = text || "Board found";
+  }
+  if (good.length < 3) { $("status").textContent = `Board found in ${good.length} of ${files.length} photos. ${REASONS[4]}`; return; }
+  let r;
+  try { r = await ask("solve", { views: good.map(v => v.corners), cols, rows, width: size[0], height: size[1] }); } catch { r = { code: -1 }; }
+  if (mine !== run) return;
+  if (r.code) { $("status").textContent = reason(r.code); return; }
+  $("status").textContent = `Board found in ${good.length} of ${files.length} photos.`;
+  good.forEach((v, i) => { v.note.textContent = `Board found, error ${r.out[19 + i].toFixed(3)} px`; });
+  last = { width: size[0], height: size[1], values: [...r.out.slice(0, 9)], deviation: [...r.out.slice(9, 18)], rms: r.out[18], photos: good.map((v, i) => ({ file: v.file, rms: r.out[19 + i] })) };
+  $("summary").textContent = `Average error: ${last.rms.toFixed(3)} pixels, from ${good.length} photos of ${size[0]} x ${size[1]} pixels.`;
+  $("values").replaceChildren(...NAMES.map((n, i) => {
+    const tr = document.createElement("tr"), digits = i < 4 ? 2 : 5;
+    const th = document.createElement("th");
+    th.textContent = n;
+    tr.append(th, ...[last.values[i], last.deviation[i]].map(v => Object.assign(document.createElement("td"), { textContent: v.toFixed(digits) })));
+    return tr;
+  }));
+  $("result").hidden = false;
+  try {
+    const flat = await ask("straighten", { camera: r.out.slice(0, 9), img: first });
+    if (flat && mine === run) await drawSmall($("straight"), flat, null);
+  } catch { /* The numbers stand on their own; only the picture is missing. */ }
+}
+
+function save(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+$("json").onclick = () => {
+  const named = v => Object.fromEntries(NAMES.map((n, i) => [n, v[i]]));
+  save("camera.json", JSON.stringify({ width: last.width, height: last.height, camera: named(last.values), deviation: named(last.deviation), rms: last.rms, photos: last.photos }, null, 2) + "\n");
+};
+$("yaml").onclick = () => {
+  const [fx, fy, cx, cy, k1, k2, p1, p2, k3] = last.values;
+  const real = v => Number.isInteger(v) ? v + "." : String(v);
+  const matrix = (name, r, c, d) => `${name}: !!opencv-matrix\n   rows: ${r}\n   cols: ${c}\n   dt: d\n   data: [ ${d.map(real).join(", ")} ]\n`;
+  save("camera.yml", `%YAML:1.0\n---\nimage_width: ${last.width}\nimage_height: ${last.height}\n` + matrix("camera_matrix", 3, 3, [fx, 0, cx, 0, fy, cy, 0, 0, 1]) + matrix("distortion_coefficients", 5, 1, [k1, k2, p1, p2, k3]) + `avg_reprojection_error: ${real(last.rms)}\n`);
+};
+$("files").onchange = e => { files = [...e.target.files]; e.target.value = ""; start(); }; // emptied, so that the same photos can be chosen again
+$("board").onchange = start;
+</script>
+</body>
+</html>

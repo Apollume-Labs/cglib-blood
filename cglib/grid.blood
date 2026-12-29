@@ -1,0 +1,350 @@
+namespace cglib
+
+/// Up to 64 corners and the few false ones around them fit on each side of the first corner.
+const SPAN: u64 = 160
+const NOBODY: u64 = 0xffff_ffff
+
+/// Spots with a place on a board. `places` lists the used cells in the order they were found, the first in the
+/// middle of the table. A cell `(c, r)` is `r * SPAN + c`.
+priv struct Grid { cell: Vec<u64>, places: Vec<u64>, owned: Vec<bool> }
+
+/// The spots by position, so that a place can be asked for its spots without looking at all of them.
+priv struct Buckets { across: u64, down: u64, from: Vec<u64>, items: Vec<u64> }
+
+const BUCKET: f64 = 16.0
+
+priv fn bucket_of(v: f64, count: u64) -> u64 { std.num.min((v.max(0.0) / BUCKET).to_u64(), count - 1) }
+
+priv fn sort_into_buckets(spots: Vec<Spot>, g: Gray) -> Buckets {
+    let across = g.w / 16 + 1
+    let down = g.h / 16 + 1
+    let from: Vec<u64> = Vec.filled(across * down + 1, 0)
+    for s in spots { from[bucket_of(s.y, down) * across + bucket_of(s.x, across) + 1] += 1 }
+    for i in 1..from.len() { from[i] += from[i - 1] }
+    let next = from.clone()
+    let items: Vec<u64> = Vec.filled(spots.len(), 0)
+    for i in 0..spots.len() {
+        let b = bucket_of(spots[i].y, down) * across + bucket_of(spots[i].x, across)
+        items[next[b]] = i
+        next[b] += 1
+    }
+    Buckets { across, down, from: move from, items: move items }
+}
+
+/// Tries spots as a first corner, strongest first, until a complete board grows from one.
+/// Returns the numbers of the spots, row by row. `image` is the one in which the spots were found.
+priv fn search_grid(image: Gray, spots: Vec<Spot>, board: Board) -> Option<Vec<u64>> {
+    let buckets = sort_into_buckets(spots, image)
+    let used: Vec<bool> = Vec.filled(spots.len(), false)
+    let g = Grid { cell: Vec.filled(SPAN * SPAN, NOBODY), places: [], owned: Vec.filled(spots.len(), false) }
+    for first in 0..spots.len() {
+        if used[first] { continue }
+        grow(mut g, spots, buckets, first)
+        for p in g.places { used[g.cell[p]] = true }
+        if g.places.len() >= board.corners() {
+            if cut(g, image, spots, board) is .Some(cells) { return .Some(cells) }
+        }
+        for p in g.places {
+            g.owned[g.cell[p]] = false
+            g.cell[p] = NOBODY
+        }
+        g.places.clear()
+    }
+    .None
+}
+
+/// Adds neighbours step by step to an empty grid.
+priv fn grow(mut g: Grid, spots: Vec<Spot>, buckets: Buckets, first: u64) {
+    let middle_cell = SPAN / 2 * SPAN + SPAN / 2
+    g.cell[middle_cell] = first
+    g.owned[first] = true
+    g.places.push(middle_cell)
+    // A cell can only guess where its neighbour is once other cells around it are known, so all are asked again
+    // while that finds more, a few times at most.
+    let before: u64 = 0
+    for _ in 0..12u64 {
+        if g.places.len() == before { break }
+        before = g.places.len()
+        let at: u64 = 0
+        while at < g.places.len() {
+            let here = g.places[at]
+            at += 1
+            let c = here % SPAN
+            let r = here / SPAN
+            if c < 2 || r < 2 || c + 2 >= SPAN || r + 2 >= SPAN { continue }
+            for side in 0..4u64 {
+                let next = step(here, side)
+                if g.cell[next] != NOBODY { continue }
+                let .Some(found) = neighbour(g, spots, buckets, here, side) else { continue }
+                g.cell[next] = found
+                g.owned[found] = true
+                g.places.push(next)
+            }
+        }
+    }
+}
+
+/// Sides 0 and 1 go along the columns, forward and back. Sides 2 and 3 go along the rows.
+priv fn step(cell: u64, side: u64) -> u64 {
+    match side { 0 => cell + 1, 1 => cell - 1, 2 => cell + SPAN, _ => cell - SPAN }
+}
+
+/// Finds the spot for the cell next to `here`, or `None`.
+priv fn neighbour(g: Grid, spots: Vec<Spot>, buckets: Buckets, here: u64, side: u64) -> Option<u64> {
+    let p = spots[g.cell[here]]
+    // The first corner has `rise` along its columns. Each step swaps the two directions.
+    let odd = (here % SPAN + here / SPAN + SPAN) % 2 == 1
+    let along_columns = side < 2
+    let direction = if along_columns != odd { p.rise } else { p.fall }
+    let dx = 0.0
+    let dy = 0.0
+    let known = false
+    // The best guess repeats the step before this one, then the same step in the line next to it.
+    let behind = g.cell[step(here, side ^ 1)]
+    if behind != NOBODY {
+        dx = p.x - spots[behind].x
+        dy = p.y - spots[behind].y
+        known = true
+    } else {
+        for turn in 0..2u64 {
+            let beside = step(here, (if along_columns { 2 } else { 0 }) + turn)
+            let ahead = step(beside, side)
+            if !known && g.cell[beside] != NOBODY && g.cell[ahead] != NOBODY {
+                dx = spots[g.cell[ahead]].x - spots[g.cell[beside]].x
+                dy = spots[g.cell[ahead]].y - spots[g.cell[beside]].y
+                known = true
+            }
+        }
+    }
+    // Only the first corner has to look along its edges, up to a fixed distance.
+    if !known && g.cell[here] != g.cell[g.places[0]] { return .None }
+    let best = NOBODY
+    let best_score = 1e18
+    let length = dx.hypot(dy)
+    let (s, c) = direction.sin_cos()
+    let sign = if side % 2 == 0 { 1.0 } else { -1.0 }
+    let reach = if known { 0.4 * length } else { 250.0 }
+    let x0 = bucket_of(p.x + dx - reach, buckets.across)
+    let x1 = bucket_of(p.x + dx + reach, buckets.across)
+    let y0 = bucket_of(p.y + dy - reach, buckets.down)
+    let y1 = bucket_of(p.y + dy + reach, buckets.down)
+    for by in y0..=y1 { for bx in x0..=x1 {
+        let b = by * buckets.across + bx
+        for k in buckets.from[b]..buckets.from[b + 1] {
+            let i = buckets.items[k]
+            if g.owned[i] { continue }
+            let q = spots[i]
+            let qx = q.x - p.x
+            let qy = q.y - p.y
+            // The next corner has the opposite colours.
+            if apart(if along_columns != odd { q.fall } else { q.rise }, direction) > 0.45 { continue }
+            if known {
+                let miss = (qx - dx).hypot(qy - dy)
+                if miss < reach && miss < best_score {
+                    best = i
+                    best_score = miss
+                }
+            } else {
+                let far = qx.hypot(qy)
+                let forward = (qx * c + qy * s) * sign
+                if far > 5.0 && far < reach && forward > 0.94 * far && far < best_score {
+                    best = i
+                    best_score = far
+                }
+            }
+        }
+    } }
+    if best == NOBODY { .None } else { .Some(best) }
+}
+
+/// Cuts exactly the asked board out of the grid and puts its corners in the promised order.
+priv fn cut(g: Grid, image: Gray, spots: Vec<Spot>, board: Board) -> Option<Vec<u64>> {
+    let c0 = SPAN
+    let r0 = SPAN
+    let c1: u64 = 0
+    let r1: u64 = 0
+    for i in g.places {
+        c0 = std.num.min(c0, i % SPAN)
+        c1 = std.num.max(c1, i % SPAN + 1)
+        r0 = std.num.min(r0, i / SPAN)
+        r1 = std.num.max(r1, i / SPAN + 1)
+    }
+    let shapes: [(u64, u64); 2] = [(board.cols, board.rows), (board.rows, board.cols)]
+    for shape in shapes {
+        let (cols, rows) = shape
+        let (a, b, c, d) = (c0, c1, r0, r1)
+        // False corners at the border make a thin extra line. The emptier border line goes first.
+        while b - a > cols || d - c > rows {
+            let least = 1e9
+            let side: u64 = 0
+            for s in 0..4u64 {
+                if (s < 2 && b - a <= cols) || (s >= 2 && d - c <= rows) { continue }
+                let n = match s { 0 => filled(g, a, a + 1, c, d), 1 => filled(g, b - 1, b, c, d), 2 => filled(g, a, b, c, c + 1), _ => filled(g, a, b, d - 1, d) }
+                if n < least {
+                    least = n
+                    side = s
+                }
+            }
+            // A line with more than a third of its corners belongs to a larger board than the one asked for.
+            if least > 0.34 { break }
+            match side { 0 => { a += 1 }, 1 => { b -= 1 }, 2 => { c += 1 }, _ => { d -= 1 } }
+        }
+        if b - a != cols || d - c != rows { continue }
+        if filled(g, a, b, c, d) < 1.0 { continue }
+        if order(g, spots, board, a, c, cols, rows) is .Some(cells) {
+            if looks_like_board(image, spots, cells, board.cols) { return .Some(cells) }
+        }
+    }
+    .None
+}
+
+priv fn filled(g: Grid, c0: u64, c1: u64, r0: u64, r1: u64) -> f64 {
+    let n: u64 = 0
+    for r in r0..r1 { for c in c0..c1 { if g.cell[r * SPAN + c] != NOBODY { n += 1 } } }
+    n.to_f64() / ((c1 - c0) * (r1 - r0)).to_f64()
+}
+
+/// Of the eight ways to read the grid, takes the ones that turn clockwise and fit the board, and picks one.
+priv fn order(g: Grid, spots: Vec<Spot>, board: Board, c0: u64, r0: u64, cols: u64, rows: u64) -> Option<Vec<u64>> {
+    let best: Vec<u64> = []
+    let best_score = 1e18
+    let fixed = (board.cols + board.rows) % 2 == 1
+    for way in 0..8u64 {
+        let swap = way >= 4
+        if (if swap { rows } else { cols }) != board.cols || (if swap { cols } else { rows }) != board.rows { continue }
+        let cells: Vec<u64> = []
+        for r in 0..board.rows {
+            for c in 0..board.cols {
+                let (x, y) = if swap { (r, c) } else { (c, r) }
+                if way % 2 == 1 { x = cols - 1 - x }
+                if way / 2 % 2 == 1 { y = rows - 1 - y }
+                cells.push(g.cell[(r0 + y) * SPAN + c0 + x])
+            }
+        }
+        if !turns_clockwise(spots, cells, board.cols) { continue }
+        let p = spots[cells[0]]
+        let q = spots[cells[1]]
+        // On an even by odd board only one of the two ends has a dark square outside its first corner.
+        if fixed && apart(p.fall, (q.y - p.y).atan2(q.x - p.x)) > apart(p.rise, (q.y - p.y).atan2(q.x - p.x)) { continue }
+        let score = p.x + p.y
+        if score < best_score {
+            best_score = score
+            best = move cells
+        }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
+}
+
+/// Whether every square of the board turns the same way, clockwise on the screen.
+priv fn turns_clockwise(spots: Vec<Spot>, cells: Vec<u64>, cols: u64) -> bool {
+    let rows = cells.len() / cols
+    for r in 0..rows - 1 {
+        for c in 0..cols - 1 {
+            let i = r * cols + c
+            let ring: [u64; 4] = [cells[i], cells[i + 1], cells[i + cols + 1], cells[i + cols]]
+            for k in 0..4u64 {
+                let p = spots[ring[k]]
+                let q = spots[ring[(k + 1) % 4]]
+                let s = spots[ring[(k + 2) % 4]]
+                if !((q.x - p.x) * (s.y - q.y) - (q.y - p.y) * (s.x - q.x) > 0.0) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The least difference in brightness between a dark square and the bright one next to it.
+const CONTRAST: f64 = 10.0
+
+/// Checks the squares themselves: the grid must be smooth, every square between and around the corners must have the
+/// right colour, and the pattern must stop there.
+priv fn looks_like_board(image: Gray, spots: Vec<Spot>, cells: Vec<u64>, cols: u64) -> bool {
+    let rows = cells.len() / cols
+    // A frame of two more lines on each side, continued from the corners inside.
+    let w = cols + 4
+    let h = rows + 4
+    let p: Vec<Point> = Vec.filled(w * h, Point { x: 0.0, y: 0.0 })
+    for r in 0..rows { for c in 0..cols {
+        let s = spots[cells[r * cols + c]]
+        p[(r + 2) * w + c + 2] = Point { x: s.x, y: s.y }
+    } }
+    for r in 2..rows + 2 {
+        for k in 0..2u64 {
+            p[r * w + 1 - k] = beyond(p[r * w + 2 - k], p[r * w + 3 - k])
+            p[r * w + cols + 2 + k] = beyond(p[r * w + cols + 1 + k], p[r * w + cols + k])
+        }
+    }
+    for c in 0..w {
+        for k in 0..2u64 {
+            p[(1 - k) * w + c] = beyond(p[(2 - k) * w + c], p[(3 - k) * w + c])
+            p[(rows + 2 + k) * w + c] = beyond(p[(rows + 1 + k) * w + c], p[(rows + k) * w + c])
+        }
+    }
+    for r in 2..rows + 2 { for c in 3..cols + 1 { if bends(p[r * w + c - 1], p[r * w + c], p[r * w + c + 1]) { return false } } }
+    for r in 3..rows + 1 { for c in 2..cols + 2 { if bends(p[(r - 1) * w + c], p[r * w + c], p[(r + 1) * w + c]) { return false } } }
+
+    // Square (c, r) lies between lines c and c + 1, and r and r + 1. The board fills 1 to cols + 1 and 1 to rows + 1.
+    let .Some(a) = square_light(image, p, w, 2, 2) else { return false }
+    let .Some(b) = square_light(image, p, w, 3, 2) else { return false }
+    let even_is_bright = a.0 > b.0
+    let bright: Vec<Option<(f64, f64)>> = Vec.with_capacity(w * h)
+    for r in 0..h - 1 { for c in 0..w - 1 { bright.push(square_light(image, p, w, c, r)) } }
+    let side = w - 1
+    for r in 1..rows + 2 { for c in 1..cols + 2 {
+        for turn in 0..2u64 {
+            let (nc, nr) = if turn == 0 { (c + 1, r) } else { (c, r + 1) }
+            if nc > cols + 1 || nr > rows + 1 { continue }
+            if !differ(bright[r * side + c], bright[nr * side + nc], ((c + r) % 2 == 0) == even_is_bright) { return false }
+        }
+    } }
+    // A board that goes on past one side has the next line of squares there.
+    for edge in 0..4u64 {
+        let along = if edge < 2 { cols } else { rows }
+        let same: u64 = 0
+        for i in 1..=along {
+            let (c, r, nc, nr) = match edge { 0 => (i, 0u64, i + 1, 0u64), 1 => (i, rows + 2, i + 1, rows + 2), 2 => (0u64, i, 0u64, i + 1), _ => (cols + 2, i, cols + 2, i + 1) }
+            if differ(bright[r * side + c], bright[nr * side + nc], ((c + r) % 2 == 0) == even_is_bright) { same += 1 }
+        }
+        if same * 2 > along { return false }
+    }
+    true
+}
+
+priv fn beyond(near: Point, inner: Point) -> Point { Point { x: 2.0 * near.x - inner.x, y: 2.0 * near.y - inner.y } }
+
+/// Whether two steps in a row differ more than a tilted board or a normal lens can explain.
+priv fn bends(a: Point, b: Point, c: Point) -> bool {
+    let turn = (a.x + c.x - 2.0 * b.x).hypot(a.y + c.y - 2.0 * b.y)
+    turn > 0.35 * (b.x - a.x).hypot(b.y - a.y).min((c.x - b.x).hypot(c.y - b.y))
+}
+
+/// The darkest and the brightest of five places inside a square, or `None` when it is not in the image.
+priv fn square_light(image: Gray, p: Vec<Point>, w: u64, c: u64, r: u64) -> Option<(f64, f64)> {
+    let a = p[r * w + c]
+    let b = p[r * w + c + 1]
+    let d = p[(r + 1) * w + c]
+    let e = p[(r + 1) * w + c + 1]
+    let low: f64 = 1e9
+    let high: f64 = -1e9
+    let places: [(f64, f64); 5] = [(0.5, 0.5), (0.35, 0.35), (0.65, 0.35), (0.35, 0.65), (0.65, 0.65)]
+    for place in places {
+        let (u, v) = place
+        // Printed boards are often cut inside their outer squares, so those are only looked at next to the corners.
+        if c == 1 { u = 0.5 + 0.5 * u } else if c + 3 == w { u = 0.5 * u }
+        if r == 1 { v = 0.5 + 0.5 * v } else if r + 3 == p.len() / w { v = 0.5 * v }
+        let x = (a.x * (1.0 - u) + b.x * u) * (1.0 - v) + (d.x * (1.0 - u) + e.x * u) * v
+        let y = (a.y * (1.0 - u) + b.y * u) * (1.0 - v) + (d.y * (1.0 - u) + e.y * u) * v
+        if !holds(image, x, y, 1.0) { return .None }
+        let light = sample(image, x, y)
+        low = low.min(light)
+        high = high.max(light)
+    }
+    .Some((low, high))
+}
+
+/// Whether every place in one square is clearly brighter than every place in the other.
+priv fn differ(a: Option<(f64, f64)>, b: Option<(f64, f64)>, a_is_bright: bool) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    if a_is_bright { x.0 > y.1 + CONTRAST } else { y.0 > x.1 + CONTRAST }
+}

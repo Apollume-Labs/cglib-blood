@@ -1,0 +1,78 @@
+/// What a web page calls. Every function gets its buffers from the page and keeps nothing between calls.
+/// 0 means done. Any other number is a reason, listed at `code`.
+namespace cglib_web
+
+/// 1 board, 2 image size, 3 options, 4 too few views, 5 corner count, 6 corner position, 7 flat view,
+/// 8 the views do not determine the camera, 9 not settled, 10 no board found, 11 wrong buffer size, 12 corners do not
+/// fit a flat board. For 5, 6, 7 and 12 the number of the view is added as `100 * (view + 1)`.
+priv fn code(e: cglib.Error) -> i32 {
+    match e {
+        .BadBoard => 1
+        .BadImageSize => 2
+        .BadOptions => 3
+        .TooFewViews => 4
+        .CornerCount { at } => 5 + 100 * (at.to_i32() + 1)
+        .BadCorner { at } => 6 + 100 * (at.to_i32() + 1)
+        .FlatView { at } => 7 + 100 * (at.to_i32() + 1)
+        .WrongCorners { at } => 12 + 100 * (at.to_i32() + 1)
+        .Degenerate => 8
+        .NotSettled => 9
+        .BoardNotFound => 10
+    }
+}
+
+const BUFFER: i32 = 11
+
+/// Finds the corners in RGBA pixels. `out` needs room for `x, y` of each corner.
+@export("cglib_find") pub fn find(rgba: [u8], width: u32, height: u32, cols: u32, rows: u32, mut out: [f64]) -> i32 {
+    let board = cglib.Board { cols: cols.to_u64(), rows: rows.to_u64() }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if cols > 64 || rows > 64 { return 1 }
+    if w > 16384 || h > 16384 { return 2 }
+    if rgba.len() != w * h * 4 || out.len() != board.cols * board.rows * 2 { return BUFFER }
+    let corners = try { cglib.find_corners(cglib.gray_from_rgba(rgba), w, h, board)? } catch { e => return code(e) }
+    for i in 0..corners.len() {
+        out[i * 2] = corners[i].x
+        out[i * 2 + 1] = corners[i].y
+    }
+    0
+}
+
+/// Calibrates from the corners of all views, one view after the other, as `x, y` pairs.
+/// `out` gets the 9 camera values, their 9 deviations, the overall error, then the error of each view.
+@export("cglib_solve") pub fn solve(corners: [f64], cols: u32, rows: u32, square: f64, width: u32, height: u32, radial: u32, tangential: u32, mut out: [f64]) -> i32 {
+    let board = cglib.Board { cols: cols.to_u64(), rows: rows.to_u64(), square }
+    if cols == 0 || rows == 0 || cols > 64 || rows > 64 { return 1 }
+    let each = board.cols * board.rows
+    if corners.len() % (each * 2) != 0 { return BUFFER }
+    let count = corners.len() / (each * 2)
+    if out.len() != 19 + count { return BUFFER }
+    let views: Vec<Vec<cglib.Point>> = Vec.with_capacity(count)
+    for v in 0..count {
+        let one: Vec<cglib.Point> = Vec.with_capacity(each)
+        for i in 0..each { one.push(cglib.Point { x: corners[(v * each + i) * 2], y: corners[(v * each + i) * 2 + 1] }) }
+        views.push(move one)
+    }
+    let options = cglib.Options { radial: radial.to_u64(), tangential: tangential != 0 }
+    let got = try { cglib.calibrate(board, views, width.to_u64(), height.to_u64(), options)? } catch { e => return code(e) }
+    write_camera(got.camera, mut out, 0)
+    write_camera(got.deviation, mut out, 9)
+    out[18] = got.rms
+    for i in 0..count { out[19 + i] = got.view_rms[i] }
+    0
+}
+
+priv fn write_camera(c: cglib.Camera, mut out: [f64], at: u64) {
+    let v: [f64; 9] = [c.fx, c.fy, c.cx, c.cy, c.k1, c.k2, c.p1, c.p2, c.k3]
+    for i in 0..9u64 { out[at + i] = v[i] }
+}
+
+/// Writes the RGBA picture without lens distortion to `out`. `camera` holds the 9 values from `cglib_solve`.
+@export("cglib_straighten") pub fn straighten(camera: [f64], rgba: [u8], width: u32, height: u32, mut out: [u8]) -> i32 {
+    if camera.len() != 9 || out.len() != rgba.len() { return BUFFER }
+    let c = cglib.Camera { fx: camera[0], fy: camera[1], cx: camera[2], cy: camera[3], k1: camera[4], k2: camera[5], p1: camera[6], p2: camera[7], k3: camera[8] }
+    let straight = try { cglib.straighten(c, rgba, width.to_u64(), height.to_u64())? } catch { e => return code(e) }
+    for i in 0..out.len() { out[i] = straight[i] }
+    0
+}

@@ -1,0 +1,374 @@
+namespace cglib
+
+const CAM: u64 = 9
+/// Below this, the scaled equations are singular to rounding.
+const SINGULAR: f64 = 1e-13
+
+/// Computes the camera from the corners found in three or more photos of one board, tilted differently in each.
+///
+/// Each view lists the corners row by row, `cols` at a time, in the order that `find_corners` returns.
+/// All photos must come from one camera with the same zoom, focus and image size.
+pub fn calibrate(board: Board, views: Vec<Vec<Point>>, width: u64, height: u64, options: Options) -> Calibration fails { Error } {
+    check_board(board)?
+    check_size(width, height)?
+    if options.radial > 3 || options.max_iterations < 1 || options.max_iterations > 10000 { fail Error.BadOptions }
+    if views.len() < 3 { fail Error.TooFewViews }
+    let w = width.to_f64()
+    let h = height.to_f64()
+    for i in 0..views.len() {
+        if views[i].len() != board.corners() { fail Error.CornerCount { at: i } }
+        for p in views[i] {
+            let inside = p.x > -w && p.x < 2.0 * w && p.y > -h && p.y < 2.0 * h
+            if !inside { fail Error.BadCorner { at: i } }
+        }
+    }
+    // The size of one square is 1 inside the search, so that its unit cannot change the rounding.
+    let plane: Vec<Point> = []
+    for r in 0..board.rows { for c in 0..board.cols { plane.push(Point { x: c.to_f64(), y: r.to_f64() }) } }
+
+    let maps: Vec<[f64; 9]> = []
+    for i in 0..views.len() {
+        let .Some(m) = homography(plane, views[i]) else { fail Error.FlatView { at: i } }
+        maps.push(m)
+    }
+    let camera = first_camera(maps, w, h)
+    let poses: Vec<Pose> = []
+    for i in 0..maps.len() {
+        let .Some(p) = first_pose(camera, maps[i]) else { fail Error.FlatView { at: i } }
+        if !cost_of(plane, views[i], camera, p).is_finite() { fail Error.WrongCorners { at: i } }
+        poses.push(p)
+    }
+    settle(plane, views, move camera, move poses, options, board.square)?
+}
+
+/// The 3x3 map from the plane to the image, by the normalised direct linear transform.
+priv fn homography(plane: Vec<Point>, seen: Vec<Point>) -> Option<[f64; 9]> {
+    let (ax, ay, ak) = centre(plane)?
+    let (bx, by, bk) = centre(seen)?
+    let m: Vec<f64> = Vec.filled(81, 0.0)
+    for i in 0..plane.len() {
+        let x = (plane[i].x - ax) * ak
+        let y = (plane[i].y - ay) * ak
+        let u = (seen[i].x - bx) * bk
+        let v = (seen[i].y - by) * bk
+        let first: [f64; 9] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, -u]
+        let second: [f64; 9] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, -v]
+        for j in 0..9u64 { for k in 0..9u64 { m[j * 9 + k] += first[j] * first[k] + second[j] * second[k] } }
+    }
+    let (e, ratio) = smallest_eigenvector(move m, 9)
+    if !(ratio > 1e-9) { return .None }
+    let n: [f64; 9] = [e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]]
+    // A map onto one line fits exactly too, but it has no inverse.
+    let det = n[0] * (n[4] * n[8] - n[5] * n[7]) - n[1] * (n[3] * n[8] - n[5] * n[6]) + n[2] * (n[3] * n[7] - n[4] * n[6])
+    if !(det.abs() > 1e-7) { return .None }
+    let back: [f64; 9] = [1.0 / bk, 0.0, bx, 0.0, 1.0 / bk, by, 0.0, 0.0, 1.0]
+    let to: [f64; 9] = [ak, 0.0, -ak * ax, 0.0, ak, -ak * ay, 0.0, 0.0, 1.0]
+    .Some(mul3(back, mul3(n, to)))
+}
+
+/// The mean of the points and the scale that brings their mean distance from it to the square root of 2.
+priv fn centre(ps: Vec<Point>) -> Option<(f64, f64, f64)> {
+    let n = ps.len().to_f64()
+    let x = 0.0
+    let y = 0.0
+    for p in ps {
+        x += p.x / n
+        y += p.y / n
+    }
+    let d = 0.0
+    for p in ps { d += (p.x - x).hypot(p.y - y) / n }
+    if !(d > 1e-9) || !d.is_finite() { return .None }
+    .Some((x, y, 2.0f64.sqrt() / d))
+}
+
+/// A first guess: the centre of the image, no distortion, and the focal lengths for which the two axes of the
+/// board are at right angles and equally long in every view (Zhang's constraints).
+priv fn first_camera(maps: Vec<[f64; 9]>, w: f64, h: f64) -> Camera {
+    let cx = (w - 1.0) / 2.0
+    let cy = (h - 1.0) / 2.0
+    let guess = w.max(h)
+    let a11 = 0.0
+    let a12 = 0.0
+    let a22 = 0.0
+    let b1 = 0.0
+    let b2 = 0.0
+    for m in maps {
+        let p: [f64; 3] = [(m[0] - cx * m[6]) / guess, (m[3] - cy * m[6]) / guess, m[6]]
+        let q: [f64; 3] = [(m[1] - cx * m[7]) / guess, (m[4] - cy * m[7]) / guess, m[7]]
+        let s = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + q[0] * q[0] + q[1] * q[1] + q[2] * q[2]
+        if !(s > 0.0) { continue }
+        let rows: [[f64; 3]; 2] = [
+            [2.0 * p[0] * q[0] / s, 2.0 * p[1] * q[1] / s, 2.0 * p[2] * q[2] / s],
+            [(p[0] * p[0] - q[0] * q[0]) / s, (p[1] * p[1] - q[1] * q[1]) / s, (p[2] * p[2] - q[2] * q[2]) / s],
+        ]
+        for r in rows {
+            a11 += r[0] * r[0]
+            a12 += r[0] * r[1]
+            a22 += r[1] * r[1]
+            b1 -= r[0] * r[2]
+            b2 -= r[1] * r[2]
+        }
+    }
+    let det = a11 * a22 - a12 * a12
+    let u = (a22 * b1 - a12 * b2) / det
+    let v = (a11 * b2 - a12 * b1) / det
+    let fx = guess / u.sqrt()
+    let fy = guess / v.sqrt()
+    let sane = fx > 0.05 * guess && fx < 50.0 * guess && fy > 0.05 * guess && fy < 50.0 * guess
+    if sane { Camera { fx, fy, cx, cy } } else { Camera { fx: guess, fy: guess, cx, cy } }
+}
+
+priv fn first_pose(c: Camera, m: [f64; 9]) -> Option<Pose> {
+    let a: [f64; 3] = [(m[0] - c.cx * m[6]) / c.fx, (m[3] - c.cy * m[6]) / c.fy, m[6]]
+    let b: [f64; 3] = [(m[1] - c.cx * m[7]) / c.fx, (m[4] - c.cy * m[7]) / c.fy, m[7]]
+    let t: [f64; 3] = [(m[2] - c.cx * m[8]) / c.fx, (m[5] - c.cy * m[8]) / c.fy, m[8]]
+    let la = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    let lb = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt()
+    // The map has no sign of its own. The board is in front of the camera.
+    let k = 2.0f64.copysign(t[2]) / (la + lb)
+    if !k.is_finite() { return .None }
+    let rotation = rotation_from_columns([a[0] * k, a[1] * k, a[2] * k], [b[0] * k, b[1] * k, b[2] * k])?
+    .Some(Pose { rotation, tx: t[0] * k, ty: t[1] * k, tz: t[2] * k })
+}
+
+/// The normal equations. The poses do not touch each other, so each keeps its own small block.
+priv struct Normal {
+    cam: Vec<f64>
+    cam_b: Vec<f64>
+    /// For each view: 6x6 pose block, 6 right-hand values, 6x9 block that links the pose to the camera.
+    pose: Vec<f64>
+    cost: f64
+}
+
+const BLOCK: u64 = 96
+
+priv fn cost_of(plane: Vec<Point>, seen: Vec<Point>, c: Camera, p: Pose) -> f64 {
+    let sum = 0.0
+    for i in 0..plane.len() {
+        let .Some(q) = c.project(p, plane[i].x, plane[i].y, 0.0) else { return std.f64.INFINITY }
+        let ex = q.x - seen[i].x
+        let ey = q.y - seen[i].y
+        sum += ex * ex + ey * ey
+    }
+    sum
+}
+
+priv fn normal(plane: Vec<Point>, views: Vec<Vec<Point>>, c: Camera, poses: Vec<Pose>, options: Options) -> Normal {
+    let cost = 0.0
+    for at in 0..views.len() { cost += cost_of(plane, views[at], c, poses[at]) }
+    let n = Normal { cam: Vec.filled(CAM * CAM, 0.0), cam_b: Vec.filled(CAM, 0.0), pose: Vec.filled(BLOCK * views.len(), 0.0), cost }
+    let use_t = if options.tangential { 1.0 } else { 0.0 }
+    let use_1 = if options.radial >= 1 { 1.0 } else { 0.0 }
+    let use_2 = if options.radial >= 2 { 1.0 } else { 0.0 }
+    let use_3 = if options.radial >= 3 { 1.0 } else { 0.0 }
+    for at in 0..views.len() {
+        let r = poses[at].rotation
+        let base = at * BLOCK
+        for i in 0..plane.len() {
+            let px = plane[i].x
+            let py = plane[i].y
+            let qa = r[0] * px + r[1] * py
+            let qb = r[3] * px + r[4] * py
+            let qc = r[6] * px + r[7] * py
+            let z = 1.0 / (qc + poses[at].tz)
+            let x = (qa + poses[at].tx) * z
+            let y = (qb + poses[at].ty) * z
+            let r2 = x * x + y * y
+            let q = bend(c, x, y)
+            let ex = c.fx * q.x + c.cx - views[at][i].x
+            let ey = c.fy * q.y + c.cy - views[at][i].y
+            let ju: [f64; 9] = [
+                q.x, 0.0, 1.0, 0.0,
+                use_1 * c.fx * x * r2, use_2 * c.fx * x * r2 * r2,
+                use_t * c.fx * 2.0 * x * y, use_t * c.fx * (r2 + 2.0 * x * x),
+                use_3 * c.fx * x * r2 * r2 * r2,
+            ]
+            let jv: [f64; 9] = [
+                0.0, q.y, 0.0, 1.0,
+                use_1 * c.fy * y * r2, use_2 * c.fy * y * r2 * r2,
+                use_t * c.fy * (r2 + 2.0 * y * y), use_t * c.fy * 2.0 * x * y,
+                use_3 * c.fy * y * r2 * r2 * r2,
+            ]
+            let ua = c.fx * q.dxx * z
+            let ub = c.fx * q.dxy * z
+            let uc = -(x * ua + y * ub)
+            let va = c.fy * q.dxy * z
+            let vb = c.fy * q.dyy * z
+            let vc = -(x * va + y * vb)
+            // A small turn w moves the rotated point q by w x q.
+            let pu: [f64; 6] = [uc * qb - ub * qc, ua * qc - uc * qa, ub * qa - ua * qb, ua, ub, uc]
+            let pv: [f64; 6] = [vc * qb - vb * qc, va * qc - vc * qa, vb * qa - va * qb, va, vb, vc]
+            for j in 0..CAM {
+                n.cam_b[j] -= ju[j] * ex + jv[j] * ey
+                for k in 0..CAM { n.cam[j * CAM + k] += ju[j] * ju[k] + jv[j] * jv[k] }
+            }
+            for j in 0..6u64 {
+                for k in 0..6u64 { n.pose[base + j * 6 + k] += pu[j] * pu[k] + pv[j] * pv[k] }
+                n.pose[base + 36 + j] -= pu[j] * ex + pv[j] * ey
+                for k in 0..CAM { n.pose[base + 42 + j * CAM + k] += pu[j] * ju[k] + pv[j] * jv[k] }
+            }
+        }
+    }
+    n
+}
+
+/// The camera equations after the poses are eliminated, and what is needed to get the pose steps back.
+priv struct Reduced { s: Vec<f64>, b: Vec<f64>, back: Vec<f64> }
+
+/// `damp` makes every diagonal entry larger by that share. Returns `None` when one pose block is singular.
+priv fn reduce(n: Normal, count: u64, damp: f64) -> Option<Reduced> {
+    let out = Reduced { s: n.cam.clone(), b: n.cam_b.clone(), back: Vec.filled(count * 60, 0.0) }
+    for j in 0..CAM {
+        // A term that is not estimated has an empty row. Its step stays 0.
+        if out.s[j * CAM + j] == 0.0 { out.s[j * CAM + j] = 1.0 }
+        out.s[j * CAM + j] *= 1.0 + damp
+    }
+    for at in 0..count {
+        let base = at * BLOCK
+        let v: Vec<f64> = n.pose.slice(base, base + 36)
+        for j in 0..6u64 { v[j * 7] *= 1.0 + damp }
+        // One solve for the right-hand side and one for each camera column.
+        for col in 0..10u64 {
+            let x: Vec<f64> = Vec.with_capacity(6)
+            for j in 0..6u64 { x.push(if col == 9 { n.pose[base + 36 + j] } else { n.pose[base + 42 + j * CAM + col] }) }
+            if !(solve_spd(v, 6, mut x) > SINGULAR) { return .None }
+            for j in 0..6u64 { out.back[at * 60 + col * 6 + j] = x[j] }
+            for row in 0..CAM {
+                let sum = 0.0
+                for j in 0..6u64 { sum += n.pose[base + 42 + j * CAM + row] * x[j] }
+                if col == 9 { out.b[row] -= sum } else { out.s[row * CAM + col] -= sum }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn moved(c: Camera, d: [f64]) -> Camera {
+    Camera {
+        fx: c.fx + d[0], fy: c.fy + d[1], cx: c.cx + d[2], cy: c.cy + d[3]
+        k1: c.k1 + d[4], k2: c.k2 + d[5], p1: c.p1 + d[6], p2: c.p2 + d[7], k3: c.k3 + d[8]
+    }
+}
+
+/// Lowers the squared pixel distances over the camera and all poses together (Levenberg-Marquardt).
+priv fn settle(plane: Vec<Point>, views: Vec<Vec<Point>>, move camera: Camera, move poses: Vec<Pose>, options: Options, square: f64) -> Calibration fails { Error } {
+    let count = views.len()
+    let n = normal(plane, views, camera, poses, options)
+    let damp = 1e-3
+    let steps: u64 = 0
+    let settled = false
+    while !settled && steps < options.max_iterations {
+        steps += 1
+        let better = false
+        if reduce(n, count, damp) is .Some(eq) {
+            let d = eq.b.clone()
+            if solve_spd(eq.s, CAM, mut d) > SINGULAR {
+                let next = moved(camera, d)
+                let next_poses: Vec<Pose> = Vec.with_capacity(count)
+                for at in 0..count {
+                    let x: [f64; 6] = [0.0; 6]
+                    for j in 0..6u64 {
+                        x[j] = eq.back[at * 60 + 54 + j]
+                        for k in 0..CAM { x[j] -= eq.back[at * 60 + k * 6 + j] * d[k] }
+                    }
+                    let p = poses[at]
+                    next_poses.push(Pose { rotation: mul3(rotation_of(x[0], x[1], x[2]), p.rotation), tx: p.tx + x[3], ty: p.ty + x[4], tz: p.tz + x[5] })
+                }
+                let cost = 0.0
+                for at in 0..count { cost += cost_of(plane, views[at], next, next_poses[at]) }
+                if next.fx > 0.0 && next.fy > 0.0 && cost.is_finite() && cost <= n.cost {
+                    better = true
+                    // Done when a nearly undamped step no longer changes the answer. The small constant covers perfect input.
+                    settled = damp < 1e-5 && n.cost - cost <= 1e-10 * n.cost + 1e-20
+                    camera = next
+                    poses = move next_poses
+                    n = normal(plane, views, camera, poses, options)
+                }
+            }
+        }
+        if better { damp = (damp * 0.1).max(1e-12) } else {
+            damp *= 10.0
+            // At the lowest point rounding decides whether a step helps, so what counts is what a full step promises.
+            if promise(n, count) <= 1e-9 * n.cost + 1e-16 { settled = true } else if damp > 1e10 { fail stuck(poses) }
+        }
+    }
+    if !settled {
+        // A few noisy photos can leave a long flat valley. Where the rest of the way is under a tenth of one standard
+        // deviation, the place reached is as good as the lowest one.
+        let variance = n.cost / (2 * plane.len() * count).to_f64()
+        if !(promise(n, count) <= 0.01 * variance) { fail stuck(poses) }
+    }
+    finish(plane, views, camera, move poses, n, steps, options, square)?
+}
+
+/// How much a full step would lower the cost if the equations were exact. Infinity when they have no answer.
+priv fn promise(n: Normal, count: u64) -> f64 {
+    let .Some(eq) = reduce(n, count, 0.0) else { return std.f64.INFINITY }
+    let d = eq.b.clone()
+    if !(solve_spd(eq.s, CAM, mut d) > SINGULAR) { return std.f64.INFINITY }
+    let sum = 0.0
+    for j in 0..CAM { sum += n.cam_b[j] * d[j] }
+    for at in 0..count {
+        for j in 0..6u64 {
+            let x = eq.back[at * 60 + 54 + j]
+            for k in 0..CAM { x -= eq.back[at * 60 + k * 6 + j] * d[k] }
+            sum += n.pose[at * BLOCK + 36 + j] * x
+        }
+    }
+    sum.abs()
+}
+
+/// Parallel boards are the usual reason why no best answer is reached.
+priv fn stuck(poses: Vec<Pose>) -> Error { if tilts(poses) < 3 { .Degenerate } else { .NotSettled } }
+
+/// How many clearly different tilts there are. Parallel boards say nothing new about the camera.
+priv fn tilts(poses: Vec<Pose>) -> u64 {
+    // The cosine of 2 degrees.
+    let same = 0.99939
+    let found: Vec<u64> = []
+    for i in 0..poses.len() {
+        let fresh = true
+        let r = poses[i].rotation
+        for j in found {
+            let q = poses[j].rotation
+            if r[2] * q[2] + r[5] * q[5] + r[8] * q[8] > same { fresh = false }
+        }
+        if fresh { found.push(i) }
+    }
+    found.len()
+}
+
+priv fn finish(plane: Vec<Point>, views: Vec<Vec<Point>>, camera: Camera, move poses: Vec<Pose>, n: Normal, iterations: u64, options: Options, square: f64) -> Calibration fails { Error } {
+    if tilts(poses) < 3 { fail Error.Degenerate }
+    let .Some(eq) = reduce(n, views.len(), 0.0) else { fail Error.Degenerate }
+    let used: u64 = 4 + options.radial + (if options.tangential { 2 } else { 0 })
+    let points = (plane.len() * views.len()).to_f64()
+    let spare = 2.0 * points - (used + 6 * views.len()).to_f64()
+    let variance = n.cost / spare
+    let dev: [f64; 9] = [0.0; 9]
+    for j in 0..CAM {
+        let free = j < 4 || (j == 4 && options.radial >= 1) || (j == 5 && options.radial >= 2) || (j == 8 && options.radial >= 3) || ((j == 6 || j == 7) && options.tangential)
+        if !free { continue }
+        let x: Vec<f64> = Vec.filled(CAM, 0.0)
+        x[j] = 1.0
+        if !(solve_spd(eq.s, CAM, mut x) > SINGULAR) { fail Error.Degenerate }
+        dev[j] = (variance * x[j]).sqrt()
+    }
+    // A focal length that is known no better than this is no answer.
+    if !(dev[0] < 0.25 * camera.fx && dev[1] < 0.25 * camera.fy) { fail Error.Degenerate }
+    let view_rms: Vec<f64> = []
+    for at in 0..views.len() { view_rms.push((cost_of(plane, views[at], camera, poses[at]) / plane.len().to_f64()).sqrt()) }
+    for p in mut poses {
+        p.tx = p.tx * square
+        p.ty = p.ty * square
+        p.tz = p.tz * square
+    }
+    Calibration {
+        camera
+        deviation: Camera { fx: dev[0], fy: dev[1], cx: dev[2], cy: dev[3], k1: dev[4], k2: dev[5], p1: dev[6], p2: dev[7], k3: dev[8] }
+        poses: move poses
+        rms: (n.cost / points).sqrt()
+        view_rms
+        iterations
+    }
+}

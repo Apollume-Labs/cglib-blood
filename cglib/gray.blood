@@ -1,0 +1,87 @@
+namespace cglib
+
+/// A grey image. 0 is black and 255 is white, row by row from the top.
+priv struct Gray { w: u64, h: u64, px: Vec<f32> }
+
+/// Turns RGBA pixels, as a browser canvas gives them, into the grey bytes that `find_corners` reads.
+pub fn gray_from_rgba(rgba: [u8]) -> Vec<u8> {
+    let n = rgba.len() / 4
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = rgba[i * 4].to_u32()
+        let g = rgba[i * 4 + 1].to_u32()
+        let b = rgba[i * 4 + 2].to_u32()
+        // The Rec. 601 weights times 65536, rounded.
+        out.push(((r * 19595 + g * 38470 + b * 7471 + 32768) / 65536).to_u8())
+    }
+    out
+}
+
+/// Averages blocks of `k` by `k` pixels. Pixels that do not fill a block at the right and the bottom are dropped.
+priv fn shrink(px: [u8], width: u64, height: u64, k: u64) -> Gray
+requires k >= 1 && px.len() == width * height {
+    let w = width / k
+    let h = height / k
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    let part = 1.0f32 / (k * k).to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let sum: u32 = 0
+            for j in 0..k {
+                let from = (y * k + j) * width + x * k
+                for v in px[from..from + k] { sum += v.to_u32() }
+            }
+            out.push(sum.to_f32() * part)
+        }
+    }
+    Gray { w, h, px: move out }
+}
+
+/// A Gaussian blur of `sigma` pixels. Outside the image the border pixel repeats.
+priv fn blur(g: Gray, sigma: f64) -> Gray {
+    let r = (sigma * 3.0).ceil().to_u64()
+    let kernel: Vec<f32> = []
+    let total = 0.0
+    for i in 0..=(2 * r) {
+        let d = i.to_f64() - r.to_f64()
+        total += (-d * d / (2.0 * sigma * sigma)).exp()
+    }
+    for i in 0..=(2 * r) {
+        let d = i.to_f64() - r.to_f64()
+        kernel.push(((-d * d / (2.0 * sigma * sigma)).exp() / total).to_f32())
+    }
+    let mid: Vec<f32> = Vec.filled(g.w * g.h, 0.0f32)
+    let out: Vec<f32> = Vec.filled(g.w * g.h, 0.0f32)
+    for y in 0..g.h {
+        for i in 0..kernel.len() {
+            let from = std.num.clamp(y + i, r, g.h - 1 + r) - r
+            let k = kernel[i]
+            for x in 0..g.w { mid[y * g.w + x] += k * g.px[from * g.w + x] }
+        }
+    }
+    for y in 0..g.h {
+        let row = y * g.w
+        for x in 0..g.w {
+            let sum = 0.0f32
+            for i in 0..kernel.len() { sum += kernel[i] * mid[row + std.num.clamp(x + i, r, g.w - 1 + r) - r] }
+            out[row + x] = sum
+        }
+    }
+    Gray { w: g.w, h: g.h, px: move out }
+}
+
+/// The brightness between pixels. The caller keeps `x` and `y` at least one pixel inside the image.
+priv fn sample(g: Gray, x: f64, y: f64) -> f64 {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let fx = x - ix.to_f64()
+    let fy = y - iy.to_f64()
+    let i = iy * g.w + ix
+    let top = g.px[i].to_f64() * (1.0 - fx) + g.px[i + 1].to_f64() * fx
+    let low = g.px[i + g.w].to_f64() * (1.0 - fx) + g.px[i + g.w + 1].to_f64() * fx
+    top * (1.0 - fy) + low * fy
+}
+
+priv fn holds(g: Gray, x: f64, y: f64, margin: f64) -> bool {
+    x >= margin && y >= margin && x < g.w.to_f64() - 1.0 - margin && y < g.h.to_f64() - 1.0 - margin
+}

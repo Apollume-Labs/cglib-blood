@@ -1,0 +1,104 @@
+namespace cglib_cli
+
+/// One photo and what was found in it.
+priv struct Photo { name: str, width: u64, height: u64, corners: Vec<cglib.Point> }
+
+@derive(std.Json)
+priv struct ViewReport { file: str, rms: f64, rotation_vector: Vec<f64>, translation: Vec<f64> }
+
+@derive(std.Json)
+priv struct Report {
+    width: u64, height: u64
+    fx: f64, fy: f64, cx: f64, cy: f64
+    k1: f64, k2: f64, p1: f64, p2: f64, k3: f64
+    deviation: Vec<f64>
+    rms: f64
+    views: Vec<ViewReport>
+    skipped: Vec<str>
+}
+
+const USAGE: str = "usage: cglib COLS ROWS SQUARE PHOTO...\n  COLS and ROWS count the inner corners of the board. SQUARE is the side of one square, in any unit.\n  With the word corners in front, it prints the corners of each photo instead.\n"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let only_corners = args.len() > 0 && args[0] == "corners"
+    let from: u64 = if only_corners { 1 } else { 0 }
+    if args.len() < from + 4 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let board = try { cglib.Board { cols: std.num.parse_u64(args[from])?, rows: std.num.parse_u64(args[from + 1])?, square: std.num.parse_f64(args[from + 2])? } } catch {
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    let photos: Vec<Photo> = []
+    let skipped: Vec<str> = []
+    for i in (from + 3)..args.len() {
+        let path = args[i]
+        match read_photo(path, board) {
+            .Ok(p) => photos.push(p)
+            .Err(why) => {
+                std.sys.Stdio.eprintln("skipped $path: $why")
+                skipped.push(path.clone())
+            }
+        }
+    }
+    if photos.is_empty() {
+        std.sys.Stdio.eprintln("error: no photo with a complete board")
+        return 1
+    }
+    let text = if only_corners { corner_lines(photos) } else {
+        match report(board, photos, move skipped) {
+            .Ok(r) => std.json.encode(r)
+            .Err(why) => {
+                std.sys.Stdio.eprintln("error: $why")
+                return 1
+            }
+        }
+    }
+    try { std.sys.Stdio.write_out("$text\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn read_photo(path: str, board: cglib.Board) -> Result<Photo, str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read the file") }
+    let img = try { image.decode(bytes, image.Caps.default())? } catch { _ => return .Err("not a photo format that is known here") }
+    let width = img.w.to_u64()
+    let height = img.h.to_u64()
+    let gray = cglib.gray_from_rgba(img.pixels)
+    match try cglib.find_corners(gray, width, height, board) {
+        .Ok(corners) => .Ok(Photo { name: path.clone(), width, height, corners })
+        .Err(e) => .Err("$e")
+    }
+}
+
+priv fn corner_lines(photos: Vec<Photo>) -> str {
+    let out = ""
+    for p in photos { for c in p.corners { out.push("${p.name} ${c.x} ${c.y}\n") } }
+    out
+}
+
+priv fn report(board: cglib.Board, photos: Vec<Photo>, move skipped: Vec<str>) -> Result<Report, str> {
+    let width = photos[0].width
+    let height = photos[0].height
+    let views: Vec<Vec<cglib.Point>> = []
+    for p in photos {
+        if p.width != width || p.height != height { return .Err("${p.name} has another size than the first photo") }
+        views.push(p.corners.clone())
+    }
+    let got = try { cglib.calibrate(board, views, width, height, cglib.Options {})? } catch { e => return .Err("$e") }
+    let c = got.camera
+    let d = got.deviation
+    let lines: Vec<ViewReport> = []
+    for i in 0..photos.len() {
+        let v = got.poses[i].rotation_vector()
+        let p = got.poses[i]
+        lines.push(ViewReport { file: photos[i].name.clone(), rms: got.view_rms[i], rotation_vector: [v[0], v[1], v[2]], translation: [p.tx, p.ty, p.tz] })
+    }
+    .Ok(Report {
+        width, height, fx: c.fx, fy: c.fy, cx: c.cx, cy: c.cy, k1: c.k1, k2: c.k2, p1: c.p1, p2: c.p2, k3: c.k3
+        deviation: [d.fx, d.fy, d.cx, d.cy, d.k1, d.k2, d.p1, d.p2, d.k3], rms: got.rms, views: move lines, skipped
+    })
+}

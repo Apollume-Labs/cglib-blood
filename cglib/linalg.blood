@@ -1,0 +1,175 @@
+namespace cglib
+
+/// Solves `a * x = b` for a symmetric positive definite `a` of size `n`, stored row by row. `b` becomes `x`.
+/// The matrix is scaled to a unit diagonal first. Returns the smallest pivot of the scaled matrix,
+/// or 0 when the matrix is not positive definite; then `b` is not usable.
+priv fn solve_spd(a: [f64], n: u64, mut b: [f64]) -> f64
+requires a.len() == n * n && b.len() == n {
+    let s: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let d = a[i * n + i]
+        if !(d > 0.0) || !d.is_finite() { return 0.0 }
+        s[i] = 1.0 / d.sqrt()
+    }
+    let l: Vec<f64> = Vec.filled(n * n, 0.0)
+    let smallest: f64 = 1.0
+    for i in 0..n {
+        for j in 0..=i {
+            let v = a[i * n + j] * s[i] * s[j]
+            for k in 0..j { v -= l[i * n + k] * l[j * n + k] }
+            if i == j {
+                if !(v > 0.0) { return 0.0 }
+                smallest = smallest.min(v)
+                l[i * n + i] = v.sqrt()
+            } else {
+                l[i * n + j] = v / l[j * n + j]
+            }
+        }
+    }
+    for i in 0..n {
+        let v = b[i] * s[i]
+        for k in 0..i { v -= l[i * n + k] * b[k] }
+        b[i] = v / l[i * n + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        let v = b[i]
+        for k in (i + 1)..n { v -= l[k * n + i] * b[k] }
+        b[i] = v / l[i * n + i]
+    }
+    for i in 0..n { b[i] = b[i] * s[i] }
+    smallest
+}
+
+/// The eigenvector of the smallest eigenvalue of a symmetric matrix, by Jacobi rotations, and the ratio of
+/// the second smallest eigenvalue to the largest. A ratio near 0 means that the vector is not unique.
+priv fn smallest_eigenvector(move a: Vec<f64>, n: u64) -> (Vec<f64>, f64)
+requires a.len() == n * n && n >= 2 {
+    let v: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n { v[i * n + i] = 1.0 }
+    for _ in 0..60u64 {
+        let off = 0.0
+        let diag = 0.0
+        for i in 0..n {
+            diag += a[i * n + i] * a[i * n + i]
+            for j in 0..i { off += a[i * n + j] * a[i * n + j] }
+        }
+        if !(off > diag * 1e-34) { break }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q]
+                if apq == 0.0 { continue }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq)
+                let t = 1.0f64.copysign(theta) / (theta.abs() + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0..n {
+                    let x = a[k * n + p]
+                    let y = a[k * n + q]
+                    a[k * n + p] = c * x - s * y
+                    a[k * n + q] = s * x + c * y
+                }
+                for k in 0..n {
+                    let x = a[p * n + k]
+                    let y = a[q * n + k]
+                    a[p * n + k] = c * x - s * y
+                    a[q * n + k] = s * x + c * y
+                }
+                for k in 0..n {
+                    let x = v[k * n + p]
+                    let y = v[k * n + q]
+                    v[k * n + p] = c * x - s * y
+                    v[k * n + q] = s * x + c * y
+                }
+            }
+        }
+    }
+    let best: u64 = 0
+    for i in 1..n { if a[i * n + i] < a[best * n + best] { best = i } }
+    let second: f64 = std.f64.INFINITY
+    let largest: f64 = 0.0
+    for i in 0..n {
+        let e = a[i * n + i]
+        largest = largest.max(e)
+        if i != best { second = second.min(e) }
+    }
+    let ratio = if largest > 0.0 { second / largest } else { 0.0 }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for k in 0..n { out.push(v[k * n + best]) }
+    (out, ratio)
+}
+
+priv fn mul3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            out[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+        }
+    }
+    out
+}
+
+/// The rotation about `w` by the length of `w` in radians.
+priv fn rotation_of(wx: f64, wy: f64, wz: f64) -> [f64; 9] {
+    let t2 = wx * wx + wy * wy + wz * wz
+    let t = t2.sqrt()
+    // Below this angle the series is exact to rounding, and the division would lose digits.
+    let small = t < 1e-4
+    let a = if small { 1.0 - t2 / 6.0 } else { t.sin() / t }
+    let b = if small { 0.5 - t2 / 24.0 } else { (1.0 - t.cos()) / t2 }
+    [
+        1.0 - b * (wy * wy + wz * wz), b * wx * wy - a * wz, b * wx * wz + a * wy,
+        b * wx * wy + a * wz, 1.0 - b * (wx * wx + wz * wz), b * wy * wz - a * wx,
+        b * wx * wz - a * wy, b * wy * wz + a * wx, 1.0 - b * (wx * wx + wy * wy),
+    ]
+}
+
+/// The rotation as an axis times an angle in radians, the form that OpenCV calls `rvec`.
+pub fn Pose.rotation_vector(p: Pose) -> [f64; 3] {
+    let r = p.rotation
+    // The quaternion with the largest part computed first, so that no angle divides by a small number.
+    let trace = r[0] + r[4] + r[8]
+    let w = 0.0
+    let q: [f64; 3] = [0.0; 3]
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        w = s / 4.0
+        q = [(r[7] - r[5]) / s, (r[2] - r[6]) / s, (r[3] - r[1]) / s]
+    } else {
+        let i: u64 = if r[0] >= r[4] && r[0] >= r[8] { 0 } else if r[4] >= r[8] { 1 } else { 2 }
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let s = (1.0 + r[i * 4] - r[j * 4] - r[k * 4]).max(0.0).sqrt() * 2.0
+        w = (r[k * 3 + j] - r[j * 3 + k]) / s
+        q[i] = s / 4.0
+        q[j] = (r[j * 3 + i] + r[i * 3 + j]) / s
+        q[k] = (r[k * 3 + i] + r[i * 3 + k]) / s
+    }
+    if w < 0.0 {
+        w = -w
+        for i in 0..3u64 { q[i] = -q[i] }
+    }
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt()
+    let scale = if n < 1e-12 { 2.0 } else { 2.0 * n.atan2(w) / n }
+    [q[0] * scale, q[1] * scale, q[2] * scale]
+}
+
+/// The nearest rotation to a matrix that is almost one: Gram-Schmidt on the first two columns, treated alike.
+priv fn rotation_from_columns(a: [f64; 3], b: [f64; 3]) -> Option<[f64; 9]> {
+    let x = unit3(a)?
+    let y = unit3(b)?
+    // The sum and difference of two unit vectors are at right angles; the wanted axes sit at 45 degrees between them.
+    let s = unit3([x[0] + y[0], x[1] + y[1], x[2] + y[2]])?
+    let d = unit3([x[0] - y[0], x[1] - y[1], x[2] - y[2]])?
+    let h = 0.5f64.sqrt()
+    let p: [f64; 3] = [h * (s[0] + d[0]), h * (s[1] + d[1]), h * (s[2] + d[2])]
+    let q: [f64; 3] = [h * (s[0] - d[0]), h * (s[1] - d[1]), h * (s[2] - d[2])]
+    let z: [f64; 3] = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    .Some([p[0], q[0], z[0], p[1], q[1], z[1], p[2], q[2], z[2]])
+}
+
+priv fn unit3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    if !(n > 1e-300) || !n.is_finite() { return .None }
+    .Some([a[0] / n, a[1] / n, a[2] / n])
+}

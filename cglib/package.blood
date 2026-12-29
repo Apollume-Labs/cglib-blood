@@ -1,0 +1,6 @@
+/// Camera calibration from photos of a flat chessboard.
+Package {
+    name: "cglib"
+    version: "0.1.0"
+    caps: []
+}
