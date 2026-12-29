@@ -17,6 +17,9 @@ priv struct Report {
     skipped: Vec<str>
 }
 
+/// Phones make photos of up to 200 megapixels. The default of the decoder stops at 32.
+const MAX_PIXELS: u64 = 200_000_000
+
 const USAGE: str = "usage: cglib COLS ROWS SQUARE PHOTO...\n  COLS and ROWS count the inner corners of the board. SQUARE is the side of one square, in any unit.\n  With the word corners in front, it prints the corners of each photo instead.\n"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -64,7 +67,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
 priv fn read_photo(path: str, board: cglib.Board) -> Result<Photo, str> needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read the file") }
-    let img = try { image.decode(bytes, image.Caps.default())? } catch { _ => return .Err("not a photo format that is known here") }
+    let img = try { image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS })? } catch { _ => return .Err("not a photo format that is known here") }
     let width = img.w.to_u64()
     let height = img.h.to_u64()
     let gray = cglib.gray_from_rgba(img.pixels)

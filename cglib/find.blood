@@ -16,6 +16,11 @@ pub fn find_corners(gray: [u8], width: u64, height: u64, board: Board) -> Vec<Po
     let tries: Vec<u64> = [usual]
     if usual > 1 { tries.push((usual + 1) / 2) }
     tries.push(usual * 2)
+    // The exact places come from a copy of at most 3000 pixels. At full size the corners of a phone photo are soft over many
+    // pixels, and the pixels of a photographed screen are sharper than the corners.
+    let m = (std.num.max(width, height) + 2999) / 3000
+    let finer = shrink(gray, width, height, m)
+    let shift = 0.5 * m.to_f64() - 0.5
     for k in tries {
         if width / k < 32 || height / k < 32 { continue }
         let small = blur(shrink(gray, width, height, k), 1.2)
@@ -25,9 +30,11 @@ pub fn find_corners(gray: [u8], width: u64, height: u64, board: Board) -> Vec<Po
         let rough: Vec<Point> = []
         for i in cells {
             let half = 0.5 * k.to_f64() - 0.5
-            rough.push(Point { x: spots[i].x * k.to_f64() + half, y: spots[i].y * k.to_f64() + half })
+            rough.push(Point { x: (spots[i].x * k.to_f64() + half - shift) / m.to_f64(), y: (spots[i].y * k.to_f64() + half - shift) / m.to_f64() })
         }
-        if refine_all(gray, width, height, rough, board.cols) is .Some(fine) { return fine }
+        if refine_all(finer, rough, board.cols) is .Some(fine) {
+            return [Point { x: p.x * m.to_f64() + shift, y: p.y * m.to_f64() + shift } for p in fine]
+        }
     }
     fail Error.BoardNotFound
 }
@@ -35,8 +42,8 @@ pub fn find_corners(gray: [u8], width: u64, height: u64, board: Board) -> Vec<Po
 /// The window around a corner reaches this share of the distance to the next line of corners.
 const WINDOW: f64 = 0.5
 
-/// Moves every corner to the exact crossing of its edges in the full image.
-priv fn refine_all(gray: [u8], width: u64, height: u64, rough: Vec<Point>, cols: u64) -> Option<Vec<Point>> {
+/// Moves every corner to the exact crossing of its edges in the image.
+priv fn refine_all(g: Gray, rough: Vec<Point>, cols: u64) -> Option<Vec<Point>> {
     let rows = rough.len() / cols
     let out: Vec<Point> = Vec.with_capacity(rough.len())
     for r in 0..rows {
@@ -56,7 +63,7 @@ priv fn refine_all(gray: [u8], width: u64, height: u64, rough: Vec<Point>, cols:
                 }
             }
             let reach = (room * WINDOW).clamp(2.0, 24.0)
-            out.push(refine(gray, width, height, p, reach, room * 0.4)?)
+            out.push(refine(g, p, reach, room * 0.4)?)
         }
     }
     .Some(out)
@@ -64,13 +71,13 @@ priv fn refine_all(gray: [u8], width: u64, height: u64, rough: Vec<Point>, cols:
 
 /// Every brightness slope near a corner is at right angles to the line back to that corner. This finds the point
 /// for which that holds best, and repeats from there. `None` when it moves further than `most` or meets the border.
-priv fn refine(gray: [u8], width: u64, height: u64, start: Point, reach: f64, most: f64) -> Option<Point> {
+priv fn refine(g: Gray, start: Point, reach: f64, most: f64) -> Option<Point> {
     let n = reach.ceil().to_i64()
     let x = start.x
     let y = start.y
     for _ in 0..40u64 {
         let margin = n.to_f64() + 2.0
-        if x < margin || y < margin || x > width.to_f64() - 1.0 - margin || y > height.to_f64() - 1.0 - margin { return .None }
+        if x < margin || y < margin || x > g.w.to_f64() - 1.0 - margin || y > g.h.to_f64() - 1.0 - margin { return .None }
         let ix = x.round().to_i64()
         let iy = y.round().to_i64()
         let a = 0.0
@@ -80,9 +87,9 @@ priv fn refine(gray: [u8], width: u64, height: u64, start: Point, reach: f64, mo
         let f = 0.0
         for dy in -n..=n {
             for dx in -n..=n {
-                let i = ((iy + dy) * width.to_i64() + ix + dx).to_u64()
-                let gx = (gray[i + 1].to_f64() - gray[i - 1].to_f64()) * 0.5
-                let gy = (gray[i + width].to_f64() - gray[i - width].to_f64()) * 0.5
+                let i = ((iy + dy) * g.w.to_i64() + ix + dx).to_u64()
+                let gx = (g.px[i + 1].to_f64() - g.px[i - 1].to_f64()) * 0.5
+                let gy = (g.px[i + g.w].to_f64() - g.px[i - g.w].to_f64()) * 0.5
                 // Offsets from the present estimate, which is not on a pixel.
                 let ox = (ix + dx).to_f64() - x
                 let oy = (iy + dy).to_f64() - y

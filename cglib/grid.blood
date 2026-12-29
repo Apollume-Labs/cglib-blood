@@ -169,33 +169,43 @@ priv fn cut(g: Grid, image: Gray, spots: Vec<Spot>, board: Board) -> Option<Vec<
         r0 = std.num.min(r0, i / SPAN)
         r1 = std.num.max(r1, i / SPAN + 1)
     }
+    // The pattern around a board, such as a checked cloth, can join the grid, so every place where the board fits is tried.
     let shapes: [(u64, u64); 2] = [(board.cols, board.rows), (board.rows, board.cols)]
     for shape in shapes {
         let (cols, rows) = shape
-        let (a, b, c, d) = (c0, c1, r0, r1)
-        // False corners at the border make a thin extra line. The emptier border line goes first.
-        while b - a > cols || d - c > rows {
-            let least = 1e9
-            let side: u64 = 0
-            for s in 0..4u64 {
-                if (s < 2 && b - a <= cols) || (s >= 2 && d - c <= rows) { continue }
-                let n = match s { 0 => filled(g, a, a + 1, c, d), 1 => filled(g, b - 1, b, c, d), 2 => filled(g, a, b, c, c + 1), _ => filled(g, a, b, d - 1, d) }
-                if n < least {
-                    least = n
-                    side = s
-                }
+        if c1 - c0 < cols || r1 - r0 < rows { continue }
+        for r in r0..=r1 - rows {
+            for c in c0..=c1 - cols {
+                if filled(g, c, c + cols, r, r + rows) < 1.0 { continue }
+                if goes_on(g, spots, c, r, cols, rows) { continue }
+                let .Some(cells) = order(g, spots, board, c, r, cols, rows) else { continue }
+                if looks_like_board(image, spots, cells, board.cols) { return .Some(cells) }
             }
-            // A line with more than a third of its corners belongs to a larger board than the one asked for.
-            if least > 0.34 { break }
-            match side { 0 => { a += 1 }, 1 => { b -= 1 }, 2 => { c += 1 }, _ => { d -= 1 } }
-        }
-        if b - a != cols || d - c != rows { continue }
-        if filled(g, a, b, c, d) < 1.0 { continue }
-        if order(g, spots, board, a, c, cols, rows) is .Some(cells) {
-            if looks_like_board(image, spots, cells, board.cols) { return .Some(cells) }
         }
     }
     .None
+}
+
+/// Whether a line beside this place holds more than a third of its corners, each where the last three inside point to.
+/// Then the place is a part of a larger board than the one asked for. Other spots that joined the grid lie scattered.
+priv fn goes_on(g: Grid, spots: Vec<Spot>, c0: u64, r0: u64, cols: u64, rows: u64) -> bool {
+    for side in 0..4u64 {
+        let along = if side < 2 { rows } else { cols }
+        let count: u64 = 0
+        for i in 0..along {
+            let edge = match side { 0 => (r0 + i) * SPAN + c0 + cols - 1, 1 => (r0 + i) * SPAN + c0, 2 => (r0 + rows - 1) * SPAN + c0 + i, _ => r0 * SPAN + c0 + i }
+            let next = g.cell[step(edge, side)]
+            if next == NOBODY { continue }
+            let a = spots[g.cell[edge]]
+            let b = spots[g.cell[step(edge, side ^ 1)]]
+            let c = spots[g.cell[step(step(edge, side ^ 1), side ^ 1)]]
+            let q = spots[next]
+            let miss = (q.x - 3.0 * a.x + 3.0 * b.x - c.x).hypot(q.y - 3.0 * a.y + 3.0 * b.y - c.y)
+            if miss < 0.2 * (a.x - b.x).hypot(a.y - b.y) { count += 1 }
+        }
+        if count * 3 > along { return true }
+    }
+    false
 }
 
 priv fn filled(g: Grid, c0: u64, c1: u64, r0: u64, r1: u64) -> f64 {
