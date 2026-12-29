@@ -20,7 +20,9 @@ file=blood-$version-$file
 [ ! -e "$folder" ] || { echo "$folder exists already" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-get() { curl --proto '=https' --retry 3 -fsSL -o "$work/$1" "$2"; echo "$3  $work/$1" | shasum -a 256 -c - >&2; }
+# Git for Windows has no shasum, and macOS had no sha256sum for a long time.
+check() { if command -v sha256sum > /dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+get() { curl --proto '=https' --retry 3 -fsSL -o "$work/$1" "$2"; echo "$3  $work/$1" | check >&2; }
 
 get "$file" "$releases/$file" "$sum"
 if [[ $file == *.zip ]]; then

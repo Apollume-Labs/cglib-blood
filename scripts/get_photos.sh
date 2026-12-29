@@ -9,4 +9,4 @@ from=https://raw.githubusercontent.com/opencv/opencv/e4f78fbcf1a773fbed69e14500e
 mkdir -p "$folder"
 cd "$folder"
 while read -r _ name; do curl --proto '=https' --retry 3 -fsSL -o "$name" "$from/$name"; done < "$sums"
-shasum -a 256 -c "$sums"
+if command -v sha256sum > /dev/null; then sha256sum -c "$sums"; else shasum -a 256 -c "$sums"; fi
