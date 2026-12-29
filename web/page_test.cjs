@@ -30,8 +30,21 @@ let current;
   await page.setInputFiles("#files", [other, ...files.slice(1, 6)]);
   await page.waitForSelector("#result:not([hidden])");
   assert.match(await page.textContent("#status"), /found in 6 of 6 photos, 5 used/);
-  assert.match(await page.textContent("#photos"), /this photo is 800 x 600, most others are 640 x 480/);
+  assert.match(await page.textContent("#photos"), /this photo is 800 x 600, the photos used are 640 x 480/);
   assert.match(await page.textContent("#advice"), /only 5 photos/);
+
+  // Without a most common size the page asks for one size.
+  await page.setInputFiles("#files", [other, files[1]]);
+  await page.waitForFunction(() => /no size is the most common/.test(document.querySelector("#status").textContent));
+
+  // Copies of a photo do not count, and an AVIF or video file is not called HEIC.
+  const film = path.join(out, "film.jpg"), heic = path.join(out, "iphone.heic");
+  fs.writeFileSync(film, "\0\0\0\x20ftypavif0000");
+  fs.writeFileSync(heic, "\0\0\0\x20ftypheic0000");
+  await page.setInputFiles("#files", [files[1], files[1], film, heic]);
+  await page.waitForFunction(() => /found in 1 of 4/.test(document.querySelector("#status").textContent));
+  const notes = await page.$$eval("#photos li", l => l.map(e => e.lastChild.textContent));
+  assert(/already in the list/.test(notes[1]) && !/HEIC/.test(notes[2]) && /HEIC/.test(notes[3]), notes.join());
 
   // The button prints the board alone, on one A4 page.
   await page.evaluate(() => { window.print = () => {}; });
@@ -57,7 +70,7 @@ let current;
   assert(fs.readFileSync(path.join(out, "camera.yml"), "utf8").includes(`data: [ ${saved.camera.fx}, 0., ${saved.camera.cx},`));
   await page.screenshot({ path: path.join(out, "page.png"), fullPage: true });
   await page.setViewportSize({ width: 375, height: 800 });
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the page is wider than a phone");
+  assert(await page.evaluate(() => (document.querySelector("details").open = true, document.documentElement.scrollWidth <= innerWidth)), "the page is wider than a phone");
 
   // Another board size finds nothing, and the old result goes away.
   await page.fill("#cols", "8");
@@ -87,7 +100,7 @@ let current;
   assert.strictEqual(await table(), plain);
   // The same photo again and again is no calibration.
   await page.setInputFiles("#files", [files[0], files[0], files[0]]);
-  await page.waitForFunction(() => /tilted in at least 3/.test(document.querySelector("#status").textContent));
+  await page.waitForFunction(() => /found in 1 of 3/.test(document.querySelector("#status").textContent));
   assert.deepStrictEqual(problems.filter(p => !p.includes("example.com")), []);
   console.log("ok");
   await browser.close();

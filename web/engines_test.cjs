@@ -157,7 +157,7 @@ async function check(b, photos, out) {
   assert(Math.abs(await focal() / 8 - one) < 5, "a large photo gives another camera");
   // The same photo again and again is no calibration.
   await b.choose([files[0], files[0], files[0]]);
-  await b.statusIs("tilted in at least 3");
+  await b.statusIs("Board found in 1 of 3");
   assert.deepStrictEqual(await b.run(() => problems), []);
   return plain;
 }

@@ -31,8 +31,7 @@ canvas { max-width: 100%; display: block; border-radius: 4px; }
   body.sheet > :not(#sheet) { display: none !important; }
   body.sheet > #sheet { display: block; width: 297mm; height: 209mm; }
 }
-@page { size: A4 landscape; margin: 0; }
-pre { white-space: pre-wrap; font-size: .75rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .75rem; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; }
 td, th { text-align: right; padding: 4px 16px 4px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
@@ -40,6 +39,7 @@ th:first-child { text-align: left; }
 #save { display: flex; flex-wrap: wrap; gap: 8px; }
 footer { margin-top: 48px; font-size: .9rem; }
 </style>
+<style id="a4" media="not all">@page { size: A4 landscape; margin: 0; }</style>
 </head>
 <body>
 <h1>Camera calibration</h1>
@@ -182,8 +182,9 @@ const MOST_PIXELS = 4096 * 4096;
 
 async function pixels(file) {
   const plain = withoutTurnMark(new Uint8Array(await file.arrayBuffer()));
-  if (!plain) throw new Error((await file.slice(4, 8).text()) === "ftyp" ? "heic" : "format");
+  if (!plain) throw new Error(/^ftyp(hei|hev|mif1|msf1)/.test(await file.slice(4, 12).text()) ? "heic" : "format");
   const bitmap = await createImageBitmap(new Blob([plain]), { colorSpaceConversion: "none" });
+  if (Math.max(bitmap.width, bitmap.height) > 16384) throw new Error("size");
   const { width, height } = bitmap, k = Math.min(1, Math.sqrt(MOST_PIXELS / (width * height)));
   const c = new OffscreenCanvas(Math.floor(width * k), Math.floor(height * k)), g = c.getContext("2d", { willReadFrequently: true });
   g.imageSmoothingQuality = "high";
@@ -252,9 +253,10 @@ async function start() {
       if (mine !== run) return;
       corners = r.corners;
       if (r.code) text = reason(r.code);
-      else { found.push({ width, height, photo: file, corners: corners.map((v, i) => (v + .5) * (i % 2 ? height / img.height : width / img.width) - .5), note, file: file.name }); }
+      else if (found.some(v => v.seen.join() === corners.join())) text = "Not used: the same photo is already in the list.";
+      else { found.push({ seen: corners, width, height, photo: file, corners: corners.map((v, i) => (v + .5) * (i % 2 ? height / img.height : width / img.width) - .5), note, file: file.name }); }
       await drawSmall(canvas, img, corners).catch(() => {});
-    } catch (e) { text = e.message === "internal" ? "Internal error while reading this photo." : e.message === "heic" ? "Browsers cannot read this iPhone format (HEIC). Export the photo as JPEG, or set Camera, Formats, Most Compatible on the iPhone." : "This file cannot be read as a JPEG, PNG or WebP photo."; }
+    } catch (e) { text = e.message === "internal" ? "Internal error while reading this photo." : e.message === "heic" ? "Browsers cannot read this iPhone format (HEIC). Export the photo as JPEG, or set Camera, Formats, Most Compatible on the iPhone." : e.message === "size" ? "This photo is wider or higher than 16384 pixels." : "This file cannot be read as a JPEG, PNG or WebP photo."; }
     if (mine !== run) return;
     note.className = text ? "bad" : "good";
     note.textContent = text || "Board found";
@@ -267,9 +269,10 @@ async function start() {
   const same = v => found.filter(o => o.width === v.width && o.height === v.height);
   const good = found.reduce((best, v) => same(v).length > best.length ? same(v) : best, []);
   const size = [good[0].width, good[0].height];
+  if (found.some(v => !good.includes(v) && same(v).length === good.length)) { $("status").textContent = "The photos have different sizes, and no size is the most common one. Use photos of one size, taken with the camera held the same way."; return; }
   for (const v of found) if (!good.includes(v)) {
     v.note.className = "bad";
-    v.note.textContent = `Not used: this photo is ${v.width} x ${v.height}, most others are ${size[0]} x ${size[1]}. Hold the camera the same way for all photos.`;
+    v.note.textContent = `Not used: this photo is ${v.width} x ${v.height}, the photos used are ${size[0]} x ${size[1]}. Use one camera setting and hold the camera the same way.`;
   }
   const count = `Board found in ${found.length} of ${files.length} photos${good.length < found.length ? `, ${good.length} used` : ""}.`;
   if (good.length < 3) { $("status").textContent = `${count} At least 3 are needed, and 10 to 20 are better. Choose all photos again together, because a new choice replaces the old one.`; return; }
@@ -331,8 +334,8 @@ let squares = "";
 for (let y = 0; y < 7; y++) for (let x = y % 2; x < 10; x += 2) squares += `M${23.5 + 25 * x} ${17 + 25 * y}h25v25h-25z`;
 $("sheet").firstChild.setAttribute("d", squares);
 // Only the button prints the board. The browser's own print command still prints the page.
-$("print").onclick = () => { document.body.classList.add("sheet"); print(); };
-onafterprint = () => document.body.classList.remove("sheet");
+$("print").onclick = () => { document.body.classList.add("sheet"); $("a4").media = "print"; print(); };
+onafterprint = () => { document.body.classList.remove("sheet"); $("a4").media = "not all"; };
 </script>
 </body>
 </html>

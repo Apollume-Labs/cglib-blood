@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 for file in cglib cli web; do
   grep -qF "version: \"$version\"" "$file/package.blood" || { echo "$file/package.blood does not say version $version" >&2; exit 1; }
 done
-grep -qF "## $version " CHANGELOG.md || { echo "CHANGELOG.md has no part for $version" >&2; exit 1; }
+grep -qE "^## ${version//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md || { echo "CHANGELOG.md has no part with a date for $version" >&2; exit 1; }
 
 out=dist/release
 tool=$out/cglib-tool-$version-linux-x86_64

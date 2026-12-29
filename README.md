@@ -52,7 +52,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 return 1
             }
         }
-        // All photos must have the same size.
+        if width != 0 && (width != photo.w.to_u64() || height != photo.h.to_u64()) {
+            std.sys.Stdio.eprintln("$path: all photos must have the same size")
+            return 1
+        }
         width = photo.w.to_u64()
         height = photo.h.to_u64()
         match try cglib.find_corners(cglib.gray_from_rgba(photo.pixels), width, height, board) {
@@ -157,8 +160,9 @@ Xiaomi, OnePlus, vivo), up to 24 megapixels. The photos are not part of this pro
 | Photos | CGLib, boards found |
 |---|---|
 | all 549 | 540 |
-| the 190 from phones | 189 (OpenCV `findChessboardCorners`: 157) |
+| the 190 from phones | 189 |
 
+OpenCV's `findChessboardCorners` found 157 of the 190 phone photos, on copies made smaller to 1400 pixels.
 No wrong board was found with the correct board size. The 9 others were refused.
 
 ## Limits
