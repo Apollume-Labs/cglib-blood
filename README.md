@@ -23,7 +23,7 @@ Status: first version, 0.1.0. It is pinned to Blood 0.0.26, because the language
 Add it to your project from the web address of this repository:
 
 ```sh
-blood pkg add ADDRESS --tag v0.1.0 --path cglib
+blood pkg add https://github.com/Apollume-Labs/cglib-blood --tag v0.1.0 --path cglib
 blood pkg add image        # Blood's own package that reads JPEG and PNG
 ```
 
