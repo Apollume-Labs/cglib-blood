@@ -88,3 +88,7 @@ jobs:
           "$RUNNER_TEMP/python/bin/pip" install --only-binary :all: -r compare/requirements.txt
           blood build cglib_cli.main -o dist/cglib-tool
           "$RUNNER_TEMP/python/bin/python" compare/compare_with_opencv.py dist/cglib-tool "$RUNNER_TEMP/photos" 6 --check
+      - name: Build the files of a release
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-dev
+          scripts/build_release.sh "$(sed -n 's/.*version: "\(.*\)".*/\1/p' cglib/package.blood)" "$RUNNER_TEMP/photos"

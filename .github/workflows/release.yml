@@ -1,4 +1,5 @@
-# Runs for a tag such as v0.1.0. It makes a draft release. A person reads it and publishes it.
+# Runs for a tag such as v0.1.0. It makes a draft release, which a person reads and publishes.
+# When a person made the release on the GitHub page, it adds the files to that release.
 name: Release
 
 on:
@@ -30,9 +31,13 @@ jobs:
         run: |
           scripts/get_photos.sh "$RUNNER_TEMP/photos"
           scripts/build_release.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/photos"
-      - name: Make the draft release
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/release/* --draft --prerelease --verify-tag
-          --title "CGLib for Blood ${GITHUB_REF_NAME#v}" --notes "The changes are in CHANGELOG.md."
+      - name: Make the draft release, or add the files to a release that exists
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/release/*
+          else
+            gh release create "$GITHUB_REF_NAME" dist/release/* --draft --prerelease --verify-tag \
+              --title "CGLib for Blood ${GITHUB_REF_NAME#v}" --notes "The changes are in CHANGELOG.md."
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
