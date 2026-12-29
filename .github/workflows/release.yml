@@ -1,0 +1,38 @@
+# Runs for a tag such as v0.1.0. It makes a draft release. A person reads it and publishes it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # to make the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the linker and musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld musl-dev
+      - name: Install Blood
+        run: scripts/install_blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build the files
+        run: |
+          scripts/get_photos.sh "$RUNNER_TEMP/photos"
+          scripts/build_release.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/photos"
+      - name: Make the draft release
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/release/* --draft --prerelease --verify-tag
+          --title "CGLib for Blood ${GITHUB_REF_NAME#v}" --notes "The changes are in CHANGELOG.md."
+        env:
+          GH_TOKEN: ${{ github.token }}

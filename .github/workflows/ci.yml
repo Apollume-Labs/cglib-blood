@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  library:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # Blood on Windows is experimental. A failure there is shown but does not stop anything.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        experimental: [false]
+        include:
+          - os: windows-2025
+            experimental: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Install Blood
+        run: scripts/install_blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood lint
+      - name: Build the command line tool
+        run: blood build cglib_cli.main -o "dist/cglib-tool$EXE"
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Check the results for real photos
+        run: |
+          scripts/get_photos.sh "$RUNNER_TEMP/photos"
+          node scripts/check_photos.cjs "dist/cglib-tool$EXE" "$RUNNER_TEMP/photos"
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  page:
+    name: page, package and comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Install Blood
+        run: scripts/install_blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build the page
+        run: web/build.sh
+      - name: Test the WebAssembly file
+        run: node web/web_test.cjs
+      - name: Get the photos
+        run: scripts/get_photos.sh "$RUNNER_TEMP/photos"
+      - name: Test the page in a browser
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --no-audit --no-fund playwright@1.63.0
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          mkdir -p "$RUNNER_TEMP/page"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node web/page_test.cjs "$RUNNER_TEMP/photos" "$RUNNER_TEMP/page"
+      - name: Add the library to a new project
+        run: scripts/check_package.sh
+      - name: Compare with OpenCV
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install --only-binary :all: -r compare/requirements.txt
+          blood build cglib_cli.main -o dist/cglib-tool
+          "$RUNNER_TEMP/python/bin/python" compare/compare_with_opencv.py dist/cglib-tool "$RUNNER_TEMP/photos" 6 --check

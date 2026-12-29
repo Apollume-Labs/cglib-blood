@@ -17,6 +17,14 @@ Status: first version, 0.1.0. It is pinned to Blood 0.0.26, because the language
 
 ## Use the library
 
+Add it to your project from the web address of this repository:
+
+```sh
+blood pkg add ADDRESS --tag v0.1.0 --path cglib
+```
+
+This writes the package and its exact commit into `package.blood` and `package.lock`.
+
 ```blood
 let board = cglib.Board { cols: 9, rows: 6, square: 25.0 }
 let views: Vec<Vec<cglib.Point>> = []
@@ -34,6 +42,9 @@ blood build cglib_cli.main -o ./cglib-tool
 ./cglib-tool 9 6 25 photos/*.jpg            # the camera, as JSON
 ./cglib-tool corners 9 6 25 photos/*.jpg    # the corners of each photo
 ```
+
+On x86-64 this program needs a processor with AVX2 and system libraries as new as those of the computer that built it.
+`scripts/build_release.sh` builds one that runs on any Linux x86-64.
 
 ## Use the page
 
@@ -56,9 +67,14 @@ Open `dist/calibrate.html` in a browser. It is one file and works without a serv
 blood check && blood test && blood lint
 web/build.sh
 node web/web_test.cjs
-node web/page_test.cjs PHOTOS OUTPUT        # needs Playwright, and left01.jpg to left14.jpg from OpenCV's samples/data
-python3 compare/compare_with_opencv.py ./cglib-tool PHOTOS 24    # needs opencv-python and scipy
+scripts/get_photos.sh PHOTOS                # downloads OpenCV's 26 sample photos
+node web/page_test.cjs PHOTOS OUTPUT        # needs Playwright 1.63.0; both folders must exist
+node scripts/check_photos.cjs ./cglib-tool PHOTOS                # fails when the results get worse
+scripts/check_package.sh                    # adds the library to a new project through git
+python3 compare/compare_with_opencv.py ./cglib-tool PHOTOS 24    # needs compare/requirements.txt
 ```
+
+With `--check` at the end, the comparison fails when the results get worse than its limits.
 
 ## Measured
 
@@ -95,6 +111,7 @@ exact corner in pixels. All three found every board.
 - A photo with a hidden corner is refused as a whole.
 - The turning mark that phones store in a photo is ignored on purpose. A program that does turn the photo needs the
   numbers turned too.
+- On Linux arm64 the tests pass in an emulator (QEMU). They have not run on a real arm64 computer yet.
 - Not tested: Windows, macOS, browsers other than Chromium, photos from phones, photos above 5 megapixels.
 
 ## License
