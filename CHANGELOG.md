@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 - not released yet
+## 0.1.0 - 2026-12-29
 
 First version. It needs Blood 0.0.26.
 

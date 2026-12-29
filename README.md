@@ -176,10 +176,11 @@ No wrong board was found with the correct board size. The 9 others were refused.
 - A lens that bends the board strongly can be refused.
 - The turning mark that phones store in a photo is ignored on purpose. A program that does turn the photo needs the
   numbers turned too.
-- On Linux arm64 the tests pass in an emulator (QEMU). They have not run on a real arm64 computer yet.
+- The library and the tool are tested on GitHub's machines for Linux x86-64, Linux arm64, macOS (Apple processor) and
+  Windows. Blood itself calls its Windows version experimental.
 - The page makes photos above 16.8 megapixels smaller to find the corners. The numbers are those of the full size.
 - The page was tested on Linux with Chromium 159, Firefox 162 and WebKitGTK 2.52, the engine family of Safari.
-- Not tested: Windows, macOS, Safari itself, the page on a real phone, HEIC photos, real photos above 24 megapixels.
+- Not tested: the page on Windows, on macOS, in Safari itself or on a real phone, HEIC photos, real photos above 24 megapixels.
 
 ## License
 
