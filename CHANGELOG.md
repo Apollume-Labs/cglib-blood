@@ -8,5 +8,5 @@ First version. It needs Blood 0.0.26.
   values, their uncertainty, and the position of the board in each photo. It also removes the lens distortion from
   points and photos.
 - `cli`: a command line tool that reads photo files and writes the camera as JSON.
-- `web`: a page that calibrates in the browser and saves the camera as JSON or as YAML for OpenCV.
+- `web`: a page that calibrates in the browser and saves the camera as JSON or as YAML for OpenCV. It can print a board.
 - `compare`: a script that compares the results with OpenCV.

@@ -10,9 +10,9 @@ const SINGULAR: f64 = 1e-13
 /// All photos must come from one camera with the same zoom, focus and image size.
 pub fn calibrate(board: Board, views: Vec<Vec<Point>>, width: u64, height: u64, options: Options) -> Calibration fails { Error } {
     check_board(board)?
-    check_size(width, height)?
-    if options.radial > 3 || options.max_iterations < 1 || options.max_iterations > 10000 { fail Error.BadOptions }
     if views.len() < 3 { fail Error.TooFewViews }
+    if options.radial > 3 || options.max_iterations < 1 || options.max_iterations > 10000 { fail Error.BadOptions }
+    check_size(width, height)?
     let w = width.to_f64()
     let h = height.to_f64()
     for i in 0..views.len() {

@@ -6,7 +6,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src blob: data:; worker-src blob:">
 <title>Camera calibration</title>
 <style>
-:root { color-scheme: light dark; --line: light-dark(#cfd4da, #3b4149); --soft: light-dark(#f4f6f8, #1b1f24); --good: light-dark(#0a7a3d, #55c98a); --bad: light-dark(#b3261e, #ff8a80); }
+:root { color-scheme: light dark; --line: #cfd4da; --soft: #f4f6f8; --good: #0a7a3d; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --line: #3b4149; --soft: #1b1f24; --good: #55c98a; --bad: #ff8a80; } }
 * { box-sizing: border-box; }
 body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 960px; padding: 24px 16px 64px; }
 h1 { font-size: 1.6rem; margin: 0; }
@@ -23,10 +24,20 @@ button:disabled { opacity: .5; cursor: default; }
 #photos li { border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow-wrap: anywhere; font-size: .9rem; }
 canvas { max-width: 100%; display: block; border-radius: 4px; }
 .good { color: var(--good); } .bad { color: var(--bad); }
+.advice { border-left: 4px solid var(--good); padding-left: 12px; } .advice.warn { border-color: var(--bad); }
+#sheet { display: none; }
+@media print {
+  body.sheet { margin: 0; padding: 0; max-width: none; }
+  body.sheet > :not(#sheet) { display: none !important; }
+  body.sheet > #sheet { display: block; width: 297mm; height: 209mm; }
+}
+@page { size: A4 landscape; margin: 0; }
+pre { white-space: pre-wrap; font-size: .75rem; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; }
 td, th { text-align: right; padding: 4px 16px 4px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 th:first-child { text-align: left; }
+#save { display: flex; flex-wrap: wrap; gap: 8px; }
 footer { margin-top: 48px; font-size: .9rem; }
 </style>
 </head>
@@ -34,12 +45,14 @@ footer { margin-top: 48px; font-size: .9rem; }
 <h1>Camera calibration</h1>
 <p>Your photos stay on this computer. This page has no permission to send anything.</p>
 
-<h2>1. Describe your chessboard</h2>
-<fieldset id="board">
+<h2 id="board-title">1. Describe your chessboard</h2>
+<fieldset id="board" aria-labelledby="board-title">
 <label>Inner corners across <input id="cols" type="number" min="3" max="64" value="9"></label>
 <label>Inner corners down <input id="rows" type="number" min="3" max="64" value="6"></label>
 </fieldset>
 <p>An inner corner is a point where four squares meet. A board with 10 by 7 squares has 9 by 6 inner corners.</p>
+<p><button id="print" type="button">Print a chessboard</button></p>
+<p>It fits A4 paper: 10 by 7 squares of 25 mm, for the numbers 9 and 6. Print it at 100 % and glue it on something flat.</p>
 
 <h2>2. Choose your photos</h2>
 <p>Use 10 to 20 photos from one camera, with the same zoom and focus. Tilt the board differently in each one, and show the whole board. JPEG, PNG and WebP photos work.</p>
@@ -49,13 +62,17 @@ footer { margin-top: 48px; font-size: .9rem; }
 
 <section id="result" hidden>
 <h2>3. Result</h2>
+<p id="advice" class="advice"></p>
 <p id="summary"></p>
-<div class="scroll"><table><thead><tr><th>Value</th><th>Result</th><th>Uncertainty (±)</th></tr></thead><tbody id="values"></tbody></table></div>
-<p><button id="json">Save as JSON</button> <button id="yaml">Save for OpenCV (YAML)</button></p>
+<div class="scroll"><table><thead><tr><th>Value</th><th>Result</th><th>Uncertainty (±, at least)</th></tr></thead><tbody id="values"></tbody></table></div>
+<p>fx and fy: the focal length in pixels. cx and cy: the centre of the image. The other values: how the lens bends lines.</p>
+<p id="save"><button id="json">Save as JSON</button> <button id="yaml">Save for OpenCV (YAML)</button></p>
 <h2>4. First photo without lens distortion</h2>
-<canvas id="straight"></canvas>
+<canvas id="straight" role="img" aria-label="First photo without lens distortion"></canvas>
 </section>
-<footer>Apollume. Created by Zakariae Mrabet. Written in Blood.</footer>
+<footer>Apollume. Created by Zakariae Mrabet. Written in Blood.
+<details><summary>Licenses</summary><pre>@LICENSES@</pre></details></footer>
+<svg id="sheet" viewBox="0 0 297 209" aria-hidden="true"><path/></svg>
 
 <script>
 "use strict";
@@ -64,7 +81,7 @@ const NAMES = ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3"];
 const REASONS = {
   1: "The board size must be 3 to 64 corners on each side.", 2: "The photo is too small or too large.", 4: "At least 3 photos with a complete board are needed.",
   12: "In one photo the corners do not fit a flat board.", 7: "In one photo the corners are on one line.", 8: "The photos are too much alike. The board must be tilted in at least 3 different ways.",
-  9: "No stable answer was found. Add more photos with different tilts.", 10: "No complete board found.",
+  9: "No stable answer was found. Add more photos with different tilts.", 10: "No complete board found. Is the whole board visible, sharp and not covered?",
 };
 const reason = c => REASONS[c % 100] || `Internal error ${c}.`;
 const $ = id => document.getElementById(id);
@@ -160,14 +177,31 @@ function withoutTurnMark(b) {
   return null;
 }
 
+// Safari before version 18 on phones has no larger canvas. Above this size the photo is made smaller to find the corners.
+const MOST_PIXELS = 4096 * 4096;
+
 async function pixels(file) {
   const plain = withoutTurnMark(new Uint8Array(await file.arrayBuffer()));
-  if (!plain) throw new Error("format");
+  if (!plain) throw new Error((await file.slice(4, 8).text()) === "ftyp" ? "heic" : "format");
   const bitmap = await createImageBitmap(new Blob([plain]), { colorSpaceConversion: "none" });
-  const c = new OffscreenCanvas(bitmap.width, bitmap.height), g = c.getContext("2d", { willReadFrequently: true });
-  g.drawImage(bitmap, 0, 0);
+  const { width, height } = bitmap, k = Math.min(1, Math.sqrt(MOST_PIXELS / (width * height)));
+  const c = new OffscreenCanvas(Math.floor(width * k), Math.floor(height * k)), g = c.getContext("2d", { willReadFrequently: true });
+  g.imageSmoothingQuality = "high";
+  g.drawImage(bitmap, 0, 0, c.width, c.height);
   bitmap.close();
-  return g.getImageData(0, 0, c.width, c.height);
+  const img = g.getImageData(0, 0, c.width, c.height);
+  c.width = c.height = 1; // Safari counts the memory of all canvases and gives no new one above its limit
+  return { img, width, height };
+}
+
+// Some browsers hand out made-up colors to stop pages from recognizing a visitor. No board can be found in those.
+function colorsAreReal() {
+  const c = new OffscreenCanvas(32, 32), g = c.getContext("2d");
+  g.fillRect(0, 0, 16, 32);
+  const { data } = g.getImageData(0, 0, 32, 32);
+  let wrong = 0;
+  for (let i = 3; i < data.length; i += 4) wrong += Math.abs(data[i] - (i / 4 % 32 < 16 ? 255 : 0));
+  return wrong / 1024 < 16;
 }
 
 async function drawSmall(canvas, img, corners) {
@@ -199,55 +233,82 @@ async function start() {
   if (!files.length) return;
   const whole = n => Number.isInteger(n) && n >= 3 && n <= 64;
   if (!whole(cols) || !whole(rows)) { $("status").textContent = REASONS[1]; return; }
-  const good = [];
-  let size = null, first = null, done = 0;
+  if (!self.WebAssembly) { $("status").textContent = "This browser has WebAssembly turned off, for example by Lockdown Mode. The page cannot compute without it."; return; }
+  if (!colorsAreReal()) { $("status").textContent = "This browser hides the colors of photos from pages, as a protection against tracking. Allow this page to read canvas data, or use another browser."; return; }
+  const found = [];
+  let done = 0;
   for (const file of files) {
     $("status").textContent = `Reading photo ${++done} of ${files.length}`;
     const li = document.createElement("li"), canvas = document.createElement("canvas"), name = document.createElement("div"), note = document.createElement("div");
     name.textContent = file.name;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", file.name);
     li.append(canvas, name, note);
     $("photos").append(li);
     let text = "", corners = null;
     try {
-      const img = await pixels(file);
+      const { img, width, height } = await pixels(file);
       const r = await ask("find", { img, cols, rows });
       if (mine !== run) return;
       corners = r.corners;
       if (r.code) text = reason(r.code);
-      else if (size && (size[0] !== img.width || size[1] !== img.height)) { text = `Not used: another size than the first photo (${size[0]} x ${size[1]}).`; corners = null; }
-      else { size = [img.width, img.height]; first = first || img; good.push({ corners, note, file: file.name }); }
+      else { found.push({ width, height, photo: file, corners: corners.map((v, i) => (v + .5) * (i % 2 ? height / img.height : width / img.width) - .5), note, file: file.name }); }
       await drawSmall(canvas, img, corners).catch(() => {});
-    } catch (e) { text = e.message === "internal" ? "Internal error while reading this photo." : "This file cannot be read as a JPEG, PNG or WebP photo."; }
+    } catch (e) { text = e.message === "internal" ? "Internal error while reading this photo." : e.message === "heic" ? "Browsers cannot read this iPhone format (HEIC). Export the photo as JPEG, or set Camera, Formats, Most Compatible on the iPhone." : "This file cannot be read as a JPEG, PNG or WebP photo."; }
     if (mine !== run) return;
     note.className = text ? "bad" : "good";
     note.textContent = text || "Board found";
   }
-  if (good.length < 3) { $("status").textContent = `Board found in ${good.length} of ${files.length} photos. ${REASONS[4]}`; return; }
+  if (!found.length) {
+    $("status").textContent = `No board found in any photo. Check the two numbers first: count the points where four squares meet, not the squares.` + (cols > 3 && rows > 3 ? ` If you counted ${cols} by ${rows} squares, enter ${cols - 1} and ${rows - 1}.` : "");
+    return;
+  }
+  // One camera setting gives one photo size. Photos that differ from the most common size are left out.
+  const same = v => found.filter(o => o.width === v.width && o.height === v.height);
+  const good = found.reduce((best, v) => same(v).length > best.length ? same(v) : best, []);
+  const size = [good[0].width, good[0].height];
+  for (const v of found) if (!good.includes(v)) {
+    v.note.className = "bad";
+    v.note.textContent = `Not used: this photo is ${v.width} x ${v.height}, most others are ${size[0]} x ${size[1]}. Hold the camera the same way for all photos.`;
+  }
+  const count = `Board found in ${found.length} of ${files.length} photos${good.length < found.length ? `, ${good.length} used` : ""}.`;
+  if (good.length < 3) { $("status").textContent = `${count} At least 3 are needed, and 10 to 20 are better. Choose all photos again together, because a new choice replaces the old one.`; return; }
   let r;
   try { r = await ask("solve", { views: good.map(v => v.corners), cols, rows, width: size[0], height: size[1] }); } catch { r = { code: -1 }; }
   if (mine !== run) return;
   if (r.code) { $("status").textContent = reason(r.code); return; }
-  $("status").textContent = `Board found in ${good.length} of ${files.length} photos.`;
+  $("status").textContent = count;
   good.forEach((v, i) => { v.note.textContent = `Board found, error ${r.out[19 + i].toFixed(3)} px`; });
   last = { width: size[0], height: size[1], values: [...r.out.slice(0, 9)], deviation: [...r.out.slice(9, 18)], rms: r.out[18], photos: good.map((v, i) => ({ file: v.file, rms: r.out[19 + i] })) };
-  $("summary").textContent = `Average error: ${last.rms.toFixed(3)} pixels, from ${good.length} photos of ${size[0]} x ${size[1]} pixels.`;
+  // One thousandth of the photo is far above what a flat board and a fixed focus give.
+  const high = last.rms > Math.max(...size) / 1000, few = good.length < 10;
+  $("advice").className = high || few ? "advice warn" : "advice";
+  $("advice").textContent = (high ? "Not reliable: the error is high. The board may be bent, or the zoom or focus changed between photos."
+    : few ? `Not reliable yet: only ${good.length} photos were used. Add photos until at least 10 show the whole board.`
+    : "Enough photos were used. Check the picture below: straight things, such as a door or the edge of the board, must look straight.")
+    + " A low error alone does not prove a good calibration.";
+  $("summary").textContent = `Error (root mean square): ${last.rms.toFixed(3)} pixels, from ${good.length} photos of ${size[0]} x ${size[1]} pixels.`;
   $("values").replaceChildren(...NAMES.map((n, i) => {
     const tr = document.createElement("tr"), digits = i < 4 ? 2 : 5;
     const th = document.createElement("th");
     th.textContent = n;
+    th.scope = "row";
     tr.append(th, ...[last.values[i], last.deviation[i]].map(v => Object.assign(document.createElement("td"), { textContent: v.toFixed(digits) })));
     return tr;
   }));
   $("result").hidden = false;
   try {
-    const flat = await ask("straighten", { camera: r.out.slice(0, 9), img: first });
+    const { img: first } = await pixels(good[0].photo);
+    const x = first.width / size[0], y = first.height / size[1], camera = r.out.slice(0, 9);
+    camera[0] *= x; camera[1] *= y; camera[2] = (camera[2] + .5) * x - .5; camera[3] = (camera[3] + .5) * y - .5;
+    const flat = await ask("straighten", { camera, img: first });
     if (flat && mine === run) await drawSmall($("straight"), flat, null);
   } catch { /* The numbers stand on their own; only the picture is missing. */ }
 }
 
-function save(name, text) {
+function save(name, type, text) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
@@ -255,16 +316,23 @@ function save(name, text) {
 
 $("json").onclick = () => {
   const named = v => Object.fromEntries(NAMES.map((n, i) => [n, v[i]]));
-  save("camera.json", JSON.stringify({ width: last.width, height: last.height, camera: named(last.values), deviation: named(last.deviation), rms: last.rms, photos: last.photos }, null, 2) + "\n");
+  save("camera.json", "application/json", JSON.stringify({ width: last.width, height: last.height, camera: named(last.values), deviation: named(last.deviation), rms: last.rms, photos: last.photos }, null, 2) + "\n");
 };
 $("yaml").onclick = () => {
   const [fx, fy, cx, cy, k1, k2, p1, p2, k3] = last.values;
   const real = v => Number.isInteger(v) ? v + "." : String(v);
   const matrix = (name, r, c, d) => `${name}: !!opencv-matrix\n   rows: ${r}\n   cols: ${c}\n   dt: d\n   data: [ ${d.map(real).join(", ")} ]\n`;
-  save("camera.yml", `%YAML:1.0\n---\nimage_width: ${last.width}\nimage_height: ${last.height}\n` + matrix("camera_matrix", 3, 3, [fx, 0, cx, 0, fy, cy, 0, 0, 1]) + matrix("distortion_coefficients", 5, 1, [k1, k2, p1, p2, k3]) + `avg_reprojection_error: ${real(last.rms)}\n`);
+  save("camera.yml", "application/yaml", `%YAML:1.0\n---\nimage_width: ${last.width}\nimage_height: ${last.height}\n` + matrix("camera_matrix", 3, 3, [fx, 0, cx, 0, fy, cy, 0, 0, 1]) + matrix("distortion_coefficients", 5, 1, [k1, k2, p1, p2, k3]) + `avg_reprojection_error: ${real(last.rms)}\n`);
 };
 $("files").onchange = e => { files = [...e.target.files]; e.target.value = ""; start(); }; // emptied, so that the same photos can be chosen again
 $("board").onchange = start;
+
+let squares = "";
+for (let y = 0; y < 7; y++) for (let x = y % 2; x < 10; x += 2) squares += `M${23.5 + 25 * x} ${17 + 25 * y}h25v25h-25z`;
+$("sheet").firstChild.setAttribute("d", squares);
+// Only the button prints the board. The browser's own print command still prints the page.
+$("print").onclick = () => { document.body.classList.add("sheet"); print(); };
+onafterprint = () => document.body.classList.remove("sheet");
 </script>
 </body>
 </html>

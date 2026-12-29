@@ -194,6 +194,7 @@ test "bad input is refused with a reason" {
     assert refusal(b, views, Options { radial: 4 }) == .Some(.BadOptions)
     assert refusal(b, views, Options { max_iterations: 1 }) == .Some(.NotSettled)
     assert refusal(b, views.slice(0, 2), Options {}) == .Some(.TooFewViews)
+    assert (try calibrate(b, [], 0, 0, Options {})) is .Err(.TooFewViews)
     let short = views.clone()
     short[2] = short[2].slice(0, 53)
     assert refusal(b, short, Options {}) == .Some(.CornerCount { at: 2 })

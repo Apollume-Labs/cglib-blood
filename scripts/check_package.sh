@@ -30,3 +30,12 @@ EOF
 blood pkg add "file://$work/cglib.git" --tag check --path cglib
 blood check
 blood run
+
+# The program in the README must compile and run too. Without photos it asks for them.
+sed -n '/^namespace app$/,/^```$/p' "$repo/README.md" | sed '$d' > main.blood
+blood pkg add image
+blood check
+answer=$(blood run 2>&1) && exit 1
+[[ $answer == *"At least 3 photos"* ]]
+blood build app.main -o app
+[[ -z ${PHOTOS:-} ]] || ./app "$PHOTOS"/left*.jpg

@@ -79,6 +79,23 @@ pub enum Error {
     BoardNotFound
 }
 
+/// The reason in a full sentence, for people.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .BadBoard => "The board must have 3 to 64 inner corners on each side, and a square size above 0."
+        .BadImageSize => "The photo must be 16 to 16384 pixels wide and high, and its data must have that size."
+        .BadOptions => "The options are not valid."
+        .TooFewViews => "At least 3 photos with a complete board are needed."
+        .CornerCount { at } => "Photo ${at + 1} has a wrong number of corners."
+        .BadCorner { at } => "Photo ${at + 1} has a corner far outside the image."
+        .FlatView { at } => "In photo ${at + 1} all corners are on one line."
+        .WrongCorners { at } => "In photo ${at + 1} the corners do not fit a flat board."
+        .Degenerate => "The photos are too much alike. The board must be tilted in at least 3 different ways."
+        .NotSettled => "No stable answer was found. Add more photos with different tilts."
+        .BoardNotFound => "No complete board found. The whole board must be visible, sharp and not covered."
+    }
+}
+
 /// The number of inner corners. A board that is too large to be valid counts as the largest number.
 pub fn Board.corners(b: Board) -> u64 { b.cols.saturating_mul(b.rows) }
 

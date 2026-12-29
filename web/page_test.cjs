@@ -20,11 +20,33 @@ let current;
   await page.waitForFunction(() => /Board found in 2 of 3/.test(document.querySelector("#status").textContent));
   assert(await page.isHidden("#result"));
 
+  // The most common photo size wins, also when another size comes first.
+  const other = path.join(out, "other-size.png");
+  fs.writeFileSync(other, Buffer.from(await page.evaluate(async bytes => {
+    const c = new OffscreenCanvas(800, 600);
+    c.getContext("2d").drawImage(await createImageBitmap(new Blob([new Uint8Array(bytes)])), 0, 0, 800, 600);
+    return [...new Uint8Array(await (await c.convertToBlob()).arrayBuffer())];
+  }, [...fs.readFileSync(files[0])])));
+  await page.setInputFiles("#files", [other, ...files.slice(1, 6)]);
+  await page.waitForSelector("#result:not([hidden])");
+  assert.match(await page.textContent("#status"), /found in 6 of 6 photos, 5 used/);
+  assert.match(await page.textContent("#photos"), /this photo is 800 x 600, most others are 640 x 480/);
+  assert.match(await page.textContent("#advice"), /only 5 photos/);
+
+  // The button prints the board alone, on one A4 page.
+  await page.evaluate(() => { window.print = () => {}; });
+  await page.click("#print");
+  const pdf = await page.pdf({ path: path.join(out, "board.pdf"), preferCSSPageSize: true, printBackground: true });
+  assert.strictEqual(pdf.toString("latin1").match(/\/Type\s*\/Page\b/g).length, 1);
+  await page.evaluate(() => dispatchEvent(new Event("afterprint")));
+  assert(await page.isHidden("#sheet") && await page.isVisible("#files"));
+
   const t = Date.now();
   await page.setInputFiles("#files", files);
   await page.waitForSelector("#result:not([hidden])", { timeout: 60000 });
   console.log("photos", files.length, "time", Date.now() - t, "ms");
   console.log(await page.textContent("#status"), await page.textContent("#summary"));
+  assert.match(await page.textContent("#advice"), /^Enough photos/);
   await page.waitForFunction(() => document.querySelector("#straight").width > 300 && document.querySelector("#straight").height > 200);
   for (const [button, name] of [["#json", "camera.json"], ["#yaml", "camera.yml"]]) {
     const [d] = await Promise.all([page.waitForEvent("download"), page.click(button)]);
@@ -40,7 +62,7 @@ let current;
   // Another board size finds nothing, and the old result goes away.
   await page.fill("#cols", "8");
   await page.dispatchEvent("#cols", "change");
-  await page.waitForFunction(() => /Board found in 0 of 13/.test(document.querySelector("#status").textContent));
+  await page.waitForFunction(() => /No board found in any photo/.test(document.querySelector("#status").textContent));
   assert(await page.isHidden("#result"));
   // The page may not reach the network even when it tries.
   assert(await page.evaluate(() => fetch("https://example.com").then(() => false, () => true)));

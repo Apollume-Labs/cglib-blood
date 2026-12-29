@@ -20,7 +20,7 @@ priv struct Report {
 /// Phones make photos of up to 200 megapixels. The default of the decoder stops at 32.
 const MAX_PIXELS: u64 = 200_000_000
 
-const USAGE: str = "usage: cglib COLS ROWS SQUARE PHOTO...\n  COLS and ROWS count the inner corners of the board. SQUARE is the side of one square, in any unit.\n  With the word corners in front, it prints the corners of each photo instead.\n"
+const USAGE: str = "usage: cglib-tool [corners] COLS ROWS SQUARE PHOTO...\n  COLS and ROWS count the inner corners of the board. SQUARE is the side of one square, in any unit.\n  With the word corners in front, it prints the corners of each photo instead.\n"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
@@ -52,6 +52,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("error: no photo with a complete board")
         return 1
     }
+    if !only_corners { keep_usual_size(mut photos, mut skipped) }
     let text = if only_corners { corner_lines(photos) } else {
         match report(board, photos, move skipped) {
             .Ok(r) => std.json.encode(r)
@@ -66,15 +67,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn read_photo(path: str, board: cglib.Board) -> Result<Photo, str> needs { std.sys.Fs } {
-    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read the file") }
-    let img = try { image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS })? } catch { _ => return .Err("not a photo format that is known here") }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("The file cannot be opened.") }
+    let img = try { image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS })? } catch { _ => return .Err("This file cannot be read as a photo.") }
     let width = img.w.to_u64()
     let height = img.h.to_u64()
     let gray = cglib.gray_from_rgba(img.pixels)
     match try cglib.find_corners(gray, width, height, board) {
         .Ok(corners) => .Ok(Photo { name: path.clone(), width, height, corners })
-        .Err(e) => .Err("$e")
+        .Err(e) => .Err(e.message())
     }
+}
+
+/// One camera setting gives one photo size. Photos that differ from the most common size are left out.
+priv fn keep_usual_size(mut photos: Vec<Photo>, mut skipped: Vec<str>) needs { std.sys.Stdio } {
+    let best: u64 = 0
+    let most: u64 = 0
+    for i in 0..photos.len() {
+        let same: u64 = 0
+        for p in photos { if p.width == photos[i].width && p.height == photos[i].height { same += 1 } }
+        if same > most {
+            most = same
+            best = i
+        }
+    }
+    let width = photos[best].width
+    let height = photos[best].height
+    let kept: Vec<Photo> = []
+    for p in photos {
+        if p.width == width && p.height == height {
+            kept.push(Photo { name: p.name.clone(), width, height, corners: p.corners.clone() })
+        } else {
+            std.sys.Stdio.eprintln("skipped ${p.name}: it is ${p.width} x ${p.height}, most others are $width x $height.")
+            skipped.push(p.name.clone())
+        }
+    }
+    photos = move kept
 }
 
 priv fn corner_lines(photos: Vec<Photo>) -> str {
@@ -88,10 +115,9 @@ priv fn report(board: cglib.Board, photos: Vec<Photo>, move skipped: Vec<str>) -
     let height = photos[0].height
     let views: Vec<Vec<cglib.Point>> = []
     for p in photos {
-        if p.width != width || p.height != height { return .Err("${p.name} has another size than the first photo") }
         views.push(p.corners.clone())
     }
-    let got = try { cglib.calibrate(board, views, width, height, cglib.Options {})? } catch { e => return .Err("$e") }
+    let got = try { cglib.calibrate(board, views, width, height, cglib.Options {})? } catch { e => return .Err(e.message()) }
     let c = got.camera
     let d = got.deviation
     let lines: Vec<ViewReport> = []
